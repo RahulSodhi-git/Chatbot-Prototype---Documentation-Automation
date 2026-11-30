@@ -107,6 +107,18 @@ CHAT_MEMORY = __import__("collections").deque(maxlen=6)   # recent user messages
 def api_chat():
     body = request.get_json(force=True); msg = (body.get("message") or "").strip()
     if not msg: return jsonify({"answer": "Ask me something about the Products section."})
+    # Opt-in graph: request-scoped history, no shared legacy chat memory.
+    import os
+    if os.getenv("AGENTIC_RAG_ENABLED") == "1":
+        try:
+            from rag.graph_pipeline import ask_graph
+            history = body.get("history", [])
+            if not isinstance(history, list) or not all(isinstance(x, str) for x in history):
+                return jsonify({"error": "history must be a list of strings"}), 400
+            return jsonify(ask_graph(msg, history=history[-5:]))
+        except Exception:
+            app.logger.exception("Agentic RAG request failed")
+            return jsonify({"answer": "The knowledge service is unavailable.", "verified": False}), 503
     # LONG-TERM CHAT MEMORY: remembered user facts ride along with the recent messages so
     # every answer tier can personalise; new lasting facts are extracted in the background
     # (consolidated ADD/UPDATE/DELETE - never just appended) so the chat is never slowed.
