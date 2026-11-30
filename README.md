@@ -1,4 +1,95 @@
-# Intelligent Document & Knowledge System — Agentic RAG + LLM Automation
+# Intelligent Document & Knowledge System
+
+Agentic documentation automation and retrieval-augmented generation (RAG).
+
+## Start here
+
+| Goal | Entry point |
+|---|---|
+| Ask questions | `python server.py` |
+| Generate documentation | `python run_pipeline.py` |
+| Desktop interface | `python desktop.py` |
+| Enable LangGraph and Bedrock | [Agentic RAG setup](AGENTIC_RAG.md) |
+| Understand the code | [Architecture guide](docs/ARCHITECTURE.md) |
+
+## Architecture
+
+```mermaid
+flowchart TD
+  A[Web application] --> B[Playwright capture]
+  B --> C[PDF and video generation]
+  C --> D[Manifest chunking]
+  D --> E[MiniLM embeddings]
+  E --> F[(ChromaDB)]
+  U[Chat UI] --> S[Flask API]
+  S --> G[LangGraph planner]
+  G --> R[Retrieve]
+  F --> R
+  R --> Q{Evidence sufficient?}
+  Q -->|Yes| W[Generate answer]
+  Q -->|Retry once| G
+  Q -->|Exhausted| X[Abstain]
+  W --> V{Verify grounding}
+  V -->|Supported| Y[Answer and sources]
+  V -->|Unsupported| X
+```
+
+## Repository map
+
+```text
+server.py                 Flask API and UI entry point
+desktop.py                Desktop launcher
+run_pipeline.py           Capture, generate, ingest entry point
+config/                   Application settings
+capture/                  Browser automation
+generate/                 PDF and video generation
+intelligence/             Existing planning, healing, memory, verification
+rag/
+  rag_engine.py           Chunking, embeddings, ChromaDB and legacy RAG
+  smart_answer.py         Existing question-aware routing
+  graph_pipeline.py       Stable compatibility entry point
+  agents/
+    state.py              Shared state and structured response schemas
+    models.py             Bedrock and OpenAI LangChain adapters
+    workflow.py           Specialist nodes and LangGraph routing
+    service.py            Application-facing graph invocation
+recipes/                  Workflow definitions
+ui/                       Frontend templates and assets
+tools/                    Development utilities
+research/                 Existing design notes
+tests/                    Automated tests
+docs/                     Architecture documentation
+requirements.txt          Existing dependencies
+requirements-agentic.txt  Optional graph dependencies
+AGENTIC_RAG.md            Agentic setup and limitations
+```
+
+## Quick start
+
+Python 3.11 recommended. Use a virtual environment.
+
+```bash
+pip install -r requirements-agentic.txt
+playwright install chromium
+python -m pytest tests/test_graph_pipeline.py -v
+python server.py
+```
+
+Open http://localhost:5000. The legacy chat remains the default.
+For the new graph, configure the environment as described in
+[AGENTIC_RAG.md](AGENTIC_RAG.md). Populate ChromaDB with generated manifests
+before querying. Browser capture can change the target application; use an
+authorized sandbox and explicit credentials.
+
+## Scope and status
+
+The graph is an opt-in prototype with specialist LLM nodes, not autonomous
+browser execution. The existing capture and documentation pipeline remains
+separate. Live provider integration and end-to-end testing are required before
+production use. Never commit credentials or confidential documentation.
+
+## Original project capabilities
+
 
 An **agentic documentation-automation platform** that watches how a task is done in
 a web application, turns it into a **step-by-step SOP with screenshots, a PDF, and a
