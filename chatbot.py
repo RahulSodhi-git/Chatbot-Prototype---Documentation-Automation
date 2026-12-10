@@ -1,10 +1,11 @@
-"""Simple one-file RAG chatbot backend.
+"""One-file chatbot for the PDFs in one known Desktop folder.
 
-Learning flow:
-    PDF folder -> text -> chunks -> embeddings -> ChromaDB -> LangGraph -> LLM
+Flow:
+    PDFs -> text -> chunks -> embeddings -> ChromaDB -> LangGraph -> LLM
 
-Start at the SETTINGS section below. In normal use, the only line a beginner
-needs to change is DOCUMENTS_FOLDER.
+Run:
+    python chatbot.py index
+    python chatbot.py ask "What is Bayesian optimization?"
 """
 
 import argparse
@@ -20,102 +21,62 @@ from typing import Any, TypedDict
 
 
 # =============================================================================
-# 1. SETTINGS - CHANGE THESE VALUES FIRST
+# 1. SIMPLE SETTINGS
 # =============================================================================
 
-# This is the Desktop folder currently containing your 22 PDFs.
-# Change only this line when you want to use another document folder.
-DOCUMENTS_FOLDER = Path.home() / "OneDrive" / "Desktop" / "docs for chatbot"
+# This is the only input location. The program reads PDFs only from this folder.
+PDF_FOLDER = Path(r"C:\Users\rsodh\OneDrive\Desktop\docs for chatbot")
 
-# ChromaDB saves the generated vectors here. Do not put original documents here.
-DATABASE_FOLDER = Path(__file__).parent / "data" / "chroma"
-COLLECTION_NAME = "chatbot_documents"
+PROJECT_FOLDER = Path(__file__).parent
+CHROMA_FOLDER = PROJECT_FOLDER / "data" / "chroma"
+CHROMA_COLLECTION = "chatbot_documents"
 
-# "simple" works offline and downloads nothing.
-# "huggingface" gives better semantic search but needs a downloaded model.
+# "simple" works immediately and downloads nothing.
+# Change to "huggingface" later for stronger semantic search.
 EMBEDDING_TYPE = "simple"
 EMBEDDING_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
 VECTOR_SIZE = 384
 
-# A chunk is a small section of document text.
 CHUNK_SIZE_WORDS = 300
 CHUNK_OVERLAP_WORDS = 50
 
-# The chatbot starts without an LLM so the RAG pipeline is free and testable.
-# Other choices: ollama, openrouter, gemini, llama_cpp, huggingface.
+# The default mode searches the PDFs without requiring an LLM.
 DEFAULT_LLM_PROVIDER = "retrieval"
 DEFAULT_LLM_MODEL = "no-llm"
 
-# The complete D drive is blocked. This includes every folder inside D:.
-EXCLUDED_DRIVES = {"D:"}
-
 
 # =============================================================================
-# 2. SMALL DATA OBJECTS
+# 2. PDF LOADING AND CHUNKING
 # =============================================================================
 
 @dataclass
 class SearchResult:
     text: str
-    source: str
+    file: str
     page: int
     score: float
 
 
-class ChatState(TypedDict, total=False):
-    """Information passed from one LangGraph step to the next."""
+def find_pdfs() -> list[Path]:
+    """Return every PDF inside the configured folder and its subfolders."""
+    if not PDF_FOLDER.exists():
+        raise FileNotFoundError(f"PDF folder does not exist: {PDF_FOLDER}")
 
-    question: str
-    provider: str
-    model_name: str
-    use_agent: bool
-    context: str
-    sources: list[dict[str, Any]]
-    answer: str
-    history: list[str]
+    pdfs = sorted(path for path in PDF_FOLDER.rglob("*.pdf") if path.is_file())
+    if not pdfs:
+        raise FileNotFoundError(f"No PDFs found in: {PDF_FOLDER}")
 
-
-# =============================================================================
-# 3. DOCUMENT SAFETY AND LOADING
-# =============================================================================
-
-def check_allowed_folder(folder: Path) -> Path:
-    """Resolve a folder and refuse D: or an entire drive root."""
-    folder = folder.expanduser().resolve()
-    drive = folder.drive.upper()
-
-    if drive in EXCLUDED_DRIVES:
-        raise PermissionError(f"Drive {drive} is blocked from this chatbot")
-
-    if drive and folder == Path(folder.anchor):
-        raise PermissionError("Choose a folder, not a complete drive")
-
-    if not folder.exists():
-        raise FileNotFoundError(
-            f"Document folder does not exist: {folder}\n"
-            "Create it, add your PDFs, or change DOCUMENTS_FOLDER at the top of chatbot.py."
-        )
-
-    if not folder.is_dir():
-        raise ValueError(f"This is not a folder: {folder}")
-
-    return folder
+    return pdfs
 
 
-def find_documents(folder: Path) -> list[Path]:
-    """Find PDF and text files inside the selected folder and its subfolders."""
-    folder = check_allowed_folder(folder)
-    files = []
-
-    for path in folder.rglob("*"):
-        if path.is_file() and path.suffix.lower() in {".pdf", ".txt", ".md"}:
-            files.append(path)
-
-    return sorted(files)
+def clean_text(text: str) -> str:
+    """Make extracted PDF text easier to search and read."""
+    text = text.replace("ﬁ", "fi").replace("ﬂ", "fl")
+    return re.sub(r"\s+", " ", text).strip()
 
 
 def read_pdf(path: Path) -> list[tuple[int, str]]:
-    """Return PDF text as a list of (page number, text)."""
+    """Extract text from each readable page of one PDF."""
     try:
         from pypdf import PdfReader
     except ImportError as exc:
@@ -132,36 +93,19 @@ def read_pdf(path: Path) -> list[tuple[int, str]]:
     return pages
 
 
-def read_document(path: Path) -> list[tuple[int, str]]:
-    """Read one supported document."""
-    if path.suffix.lower() == ".pdf":
-        return read_pdf(path)
-
-    text = clean_text(path.read_text(encoding="utf-8", errors="ignore"))
-    return [(1, text)] if text else []
-
-
-def clean_text(text: str) -> str:
-    """Remove repeated spaces while keeping the words readable."""
-    text = text.replace("ﬁ", "fi").replace("ﬂ", "fl")
-    return re.sub(r"\s+", " ", text).strip()
-
-
-def split_into_chunks(text: str) -> list[str]:
-    """Split text into overlapping word groups."""
+def split_text(text: str) -> list[str]:
+    """Split long page text into overlapping groups of words."""
     words = text.split()
-    if not words:
-        return []
-
     step = CHUNK_SIZE_WORDS - CHUNK_OVERLAP_WORDS
+
     if step <= 0:
-        raise ValueError("CHUNK_OVERLAP_WORDS must be smaller than CHUNK_SIZE_WORDS")
+        raise ValueError("Chunk overlap must be smaller than chunk size")
 
     chunks = []
     for start in range(0, len(words), step):
-        chunk = words[start : start + CHUNK_SIZE_WORDS]
-        if chunk:
-            chunks.append(" ".join(chunk))
+        chunk_words = words[start : start + CHUNK_SIZE_WORDS]
+        if chunk_words:
+            chunks.append(" ".join(chunk_words))
         if start + CHUNK_SIZE_WORDS >= len(words):
             break
 
@@ -169,14 +113,11 @@ def split_into_chunks(text: str) -> list[str]:
 
 
 # =============================================================================
-# 4. EMBEDDINGS
+# 3. EMBEDDINGS
 # =============================================================================
 
 class SimpleEmbeddings:
-    """Offline embeddings for learning and basic keyword similarity."""
-
-    def __init__(self, vector_size: int = VECTOR_SIZE):
-        self.vector_size = vector_size
+    """Free offline embeddings for learning and basic document search."""
 
     def embed_documents(self, texts: list[str]) -> list[list[float]]:
         return [self._embed(text) for text in texts]
@@ -185,12 +126,12 @@ class SimpleEmbeddings:
         return self._embed(text)
 
     def _embed(self, text: str) -> list[float]:
-        vector = [0.0] * self.vector_size
+        vector = [0.0] * VECTOR_SIZE
         words = re.findall(r"[a-z0-9]+", text.lower())
 
         for word in words:
             digest = hashlib.sha256(word.encode("utf-8")).digest()
-            position = int.from_bytes(digest[:4], "big") % self.vector_size
+            position = int.from_bytes(digest[:4], "big") % VECTOR_SIZE
             sign = 1.0 if digest[4] % 2 == 0 else -1.0
             vector[position] += sign
 
@@ -220,124 +161,133 @@ def get_embeddings() -> Any:
 
 
 # =============================================================================
-# 5. CHROMADB VECTOR DATABASE
+# 4. CHROMADB VECTOR DATABASE
 # =============================================================================
 
 def get_database() -> Any:
-    """Open the persistent ChromaDB vector database."""
+    """Open the ChromaDB collection used by this chatbot."""
     try:
         from langchain_chroma import Chroma
     except ImportError as exc:
-        raise RuntimeError(
-            "Install with: pip install langchain-chroma chromadb"
-        ) from exc
+        raise RuntimeError("Install with: pip install langchain-chroma chromadb") from exc
 
-    DATABASE_FOLDER.mkdir(parents=True, exist_ok=True)
+    CHROMA_FOLDER.mkdir(parents=True, exist_ok=True)
     return Chroma(
-        collection_name=COLLECTION_NAME,
-        persist_directory=str(DATABASE_FOLDER),
+        collection_name=CHROMA_COLLECTION,
+        persist_directory=str(CHROMA_FOLDER),
         embedding_function=get_embeddings(),
     )
 
 
 def make_chunk_id(path: Path, page: int, chunk_number: int, text: str) -> str:
-    """Create the same ID when the same document chunk is indexed again."""
-    value = f"{path.resolve()}|{page}|{chunk_number}|{text}"
+    value = f"{path}|{page}|{chunk_number}|{text}"
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
-def index_documents(folder: Path = DOCUMENTS_FOLDER) -> dict[str, int]:
-    """Read documents, make chunks, embed them, and save them in ChromaDB."""
+def index_pdfs() -> dict[str, int]:
+    """Replace the current collection with fresh vectors from the PDF folder."""
     try:
         from langchain_core.documents import Document
     except ImportError as exc:
         raise RuntimeError("Install LangChain with: pip install langchain") from exc
 
-    files = find_documents(folder)
-    if not files:
-        raise FileNotFoundError(f"No PDF, TXT, or MD files found in {folder.resolve()}")
-
-    database = get_database()
+    pdfs = find_pdfs()
     documents = []
     document_ids = []
-    successful_sources = []
-    failed_files = 0
+    failed = 0
 
-    for path in files:
+    # Read everything before replacing the old collection. If PDF reading fails
+    # completely, the existing database remains available.
+    for pdf in pdfs:
+        chunks_before = len(documents)
         try:
-            chunks_before_this_file = len(documents)
-            for page_number, page_text in read_document(path):
-                for chunk_number, chunk in enumerate(split_into_chunks(page_text), start=1):
+            for page_number, page_text in read_pdf(pdf):
+                for chunk_number, chunk in enumerate(split_text(page_text), start=1):
                     documents.append(
                         Document(
                             page_content=chunk,
                             metadata={
-                                "source": str(path.resolve()),
-                                "filename": path.name,
+                                "file": str(pdf),
+                                "filename": pdf.name,
                                 "page": page_number,
                                 "chunk": chunk_number,
                             },
                         )
                     )
                     document_ids.append(
-                        make_chunk_id(path, page_number, chunk_number, chunk)
+                        make_chunk_id(pdf, page_number, chunk_number, chunk)
                     )
-            if len(documents) == chunks_before_this_file:
-                failed_files += 1
-                print(f"Skipped {path.name}: no readable text")
+
+            if len(documents) == chunks_before:
+                failed += 1
+                print(f"Skipped: {pdf.name} (no readable text)")
             else:
-                successful_sources.append(str(path.resolve()))
-                print(f"Loaded: {path.name}")
+                print(f"Loaded: {pdf.name}")
         except Exception as exc:
-            failed_files += 1
-            print(f"Skipped {path.name}: {exc}")
+            failed += 1
+            print(f"Skipped: {pdf.name} ({exc})")
 
     if not documents:
-        raise RuntimeError("The files were found, but no readable text was extracted")
+        raise RuntimeError("No readable PDF text was found")
 
-    # Replace old chunks from these files. This prevents duplicates when a PDF
-    # is edited and indexed again.
-    for source in successful_sources:
-        database.delete(where={"source": source})
-
+    database = get_database()
+    database.delete_collection()
+    database = get_database()
     database.add_documents(documents, ids=document_ids)
 
     report = {
-        "files_found": len(files),
-        "files_failed": failed_files,
+        "pdfs_found": len(pdfs),
+        "pdfs_failed": failed,
         "chunks_saved": len(documents),
     }
     print(json.dumps(report, indent=2))
     return report
 
 
-def search_documents(question: str, limit: int = 5) -> list[SearchResult]:
-    """Find document chunks that are closest to the question."""
+def search_pdfs(question: str, limit: int = 5) -> list[SearchResult]:
+    """Return the PDF chunks most closely related to a question."""
     matches = get_database().similarity_search_with_score(question, k=limit)
     results = []
 
     for document, distance in matches:
-        # Chroma returns distance: smaller means more similar. Convert it to a
-        # friendly 0-to-1 score where a larger number means a better match.
         score = 1.0 / (1.0 + max(float(distance), 0.0))
         results.append(
             SearchResult(
                 text=document.page_content,
-                source=document.metadata.get("source", "Unknown file"),
+                file=document.metadata.get("file", "Unknown PDF"),
                 page=int(document.metadata.get("page", 0)),
-                score=float(score),
+                score=score,
             )
         )
 
     return results
 
 
+def format_results(results: list[SearchResult]) -> tuple[str, list[dict[str, Any]]]:
+    """Prepare retrieved text for an LLM and sources for the user."""
+    context = []
+    sources = []
+
+    for number, result in enumerate(results, start=1):
+        context.append(f"[{number}] {result.file}, page {result.page}\n{result.text}")
+        sources.append(
+            {
+                "number": number,
+                "file": result.file,
+                "page": result.page,
+                "score": result.score,
+            }
+        )
+
+    return "\n\n".join(context), sources
+
+
 # =============================================================================
-# 6. MULTI-LLM SELECTION
+# 5. MULTIPLE LLM PROVIDERS
 # =============================================================================
 
 def get_llm(provider: str, model_name: str) -> Any:
-    """Create one LLM. The rest of the chatbot stays the same."""
+    """Create the selected local or hosted language model."""
     provider = provider.lower()
 
     if provider == "retrieval":
@@ -357,7 +307,7 @@ def get_llm(provider: str, model_name: str) -> Any:
             raise RuntimeError("Install with: pip install langchain-openai") from exc
         api_key = os.getenv("OPENROUTER_API_KEY")
         if not api_key:
-            raise RuntimeError("Set the OPENROUTER_API_KEY environment variable")
+            raise RuntimeError("Set OPENROUTER_API_KEY first")
         return ChatOpenAI(
             model=model_name,
             api_key=api_key,
@@ -371,7 +321,7 @@ def get_llm(provider: str, model_name: str) -> Any:
         except ImportError as exc:
             raise RuntimeError("Install with: pip install langchain-google-genai") from exc
         if not os.getenv("GOOGLE_API_KEY"):
-            raise RuntimeError("Set the GOOGLE_API_KEY environment variable")
+            raise RuntimeError("Set GOOGLE_API_KEY first")
         return ChatGoogleGenerativeAI(model=model_name, temperature=0.1)
 
     if provider == "llama_cpp":
@@ -381,7 +331,7 @@ def get_llm(provider: str, model_name: str) -> Any:
             raise RuntimeError(
                 "Install with: pip install langchain-community llama-cpp-python"
             ) from exc
-        model_path = Path(model_name).expanduser().resolve()
+        model_path = Path(model_name).resolve()
         if not model_path.is_file():
             raise FileNotFoundError(f"GGUF model not found: {model_path}")
         return ChatLlamaCpp(
@@ -399,80 +349,55 @@ def get_llm(provider: str, model_name: str) -> Any:
             raise RuntimeError(
                 "Install with: pip install langchain-huggingface transformers torch"
             ) from exc
-        local_model = Path(model_name).expanduser().resolve()
-        if not local_model.exists():
-            raise FileNotFoundError(f"Local Hugging Face model not found: {local_model}")
+        model_path = Path(model_name).resolve()
+        if not model_path.exists():
+            raise FileNotFoundError(f"Local model not found: {model_path}")
         pipeline = HuggingFacePipeline.from_model_id(
-            model_id=str(local_model),
+            model_id=str(model_path),
             task="text-generation",
             model_kwargs={"local_files_only": True},
             pipeline_kwargs={"max_new_tokens": 1024},
         )
         return ChatHuggingFace(llm=pipeline)
 
-    raise ValueError(f"Unknown LLM provider: {provider}")
+    raise ValueError(f"Unknown provider: {provider}")
 
 
-def print_models() -> None:
-    """Show supported providers and simple examples."""
+def show_models() -> None:
     models = [
-        ["retrieval", "no-llm", "Free, offline, shows matching document text"],
-        ["ollama", "qwen3.5:2b", "Free local model through Ollama"],
-        ["ollama", "gemma3:4b", "Free local model through Ollama"],
+        ["retrieval", "no-llm", "Free and offline; returns matching PDF text"],
+        ["ollama", "qwen3.5:2b", "Free local Ollama model"],
+        ["ollama", "gemma3:4b", "Free local Ollama model"],
         ["llama_cpp", r"C:\models\model.gguf", "Free local GGUF model"],
-        ["huggingface", r"C:\models\local-model", "Free local Transformers model"],
-        ["openrouter", "openrouter/free", "Hosted free-router; API key required"],
-        ["gemini", "your-gemini-model", "Hosted model; API key required"],
+        ["huggingface", r"C:\models\local-model", "Free local model"],
+        ["openrouter", "openrouter/free", "Hosted; API key required"],
+        ["gemini", "your-gemini-model", "Hosted; API key required"],
     ]
     print(json.dumps(models, indent=2))
 
 
 # =============================================================================
-# 7. LANGCHAIN RAG AND AI AGENT
+# 6. LANGCHAIN AGENT
 # =============================================================================
 
-def format_search_results(results: list[SearchResult]) -> tuple[str, list[dict[str, Any]]]:
-    """Prepare retrieved text and simple source information."""
-    context_parts = []
-    sources = []
-
-    for number, result in enumerate(results, start=1):
-        context_parts.append(
-            f"[{number}] File: {result.source}, page {result.page}\n{result.text}"
-        )
-        sources.append(
-            {
-                "number": number,
-                "file": result.source,
-                "page": result.page,
-                "score": result.score,
-            }
-        )
-
-    return "\n\n".join(context_parts), sources
-
-
 def make_agent_tools() -> list[Any]:
-    """Give an AI agent permission to search the document database."""
     try:
         from langchain_core.tools import tool
     except ImportError as exc:
         raise RuntimeError("Install LangChain with: pip install langchain") from exc
 
     @tool
-    def search_knowledge_base(question: str) -> str:
-        """Search the user's indexed PDFs for information relevant to a question."""
-        results = search_documents(question, limit=5)
-        context, _ = format_search_results(results)
-        return context or "No matching document text was found."
+    def search_pdf_knowledge(question: str) -> str:
+        """Search the indexed PDF collection for information about a question."""
+        context, _ = format_results(search_pdfs(question))
+        return context or "No matching PDF information was found."
 
-    return [search_knowledge_base]
+    return [search_pdf_knowledge]
 
 
 def run_agent(question: str, llm: Any) -> str:
-    """Run a small LangChain tool-using agent."""
     if llm is None:
-        raise RuntimeError("Agent mode needs an LLM; retrieval-only mode has no LLM")
+        raise RuntimeError("Agent mode needs an LLM")
 
     try:
         from langchain.agents import create_agent
@@ -483,8 +408,8 @@ def run_agent(question: str, llm: Any) -> str:
         model=llm,
         tools=make_agent_tools(),
         system_prompt=(
-            "You are a document assistant. Search the knowledge base before answering. "
-            "Say when the documents do not contain the answer."
+            "You answer questions about the indexed PDFs. Search the PDF knowledge "
+            "before answering and say when the answer is not present."
         ),
     )
     result = agent.invoke({"messages": [{"role": "user", "content": question}]})
@@ -492,11 +417,19 @@ def run_agent(question: str, llm: Any) -> str:
 
 
 # =============================================================================
-# 8. LANGGRAPH WORKFLOW
+# 7. LANGGRAPH CHAT WORKFLOW
 # =============================================================================
 
-def build_chat_graph(provider: str, model_name: str) -> Any:
-    """Build a readable workflow: retrieve -> answer, or agent -> answer."""
+class ChatState(TypedDict, total=False):
+    question: str
+    use_agent: bool
+    context: str
+    sources: list[dict[str, Any]]
+    answer: str
+    history: list[str]
+
+
+def build_graph(provider: str, model_name: str) -> Any:
     try:
         from langchain_core.output_parsers import StrOutputParser
         from langchain_core.prompts import ChatPromptTemplate
@@ -508,11 +441,10 @@ def build_chat_graph(provider: str, model_name: str) -> Any:
     llm = get_llm(provider, model_name)
 
     def choose_path(state: ChatState) -> str:
-        return "agent" if state.get("use_agent", False) else "retrieve"
+        return "agent" if state.get("use_agent") else "retrieve"
 
     def retrieve(state: ChatState) -> dict[str, Any]:
-        results = search_documents(state["question"], limit=5)
-        context, sources = format_search_results(results)
+        context, sources = format_results(search_pdfs(state["question"]))
         return {"context": context, "sources": sources}
 
     def answer(state: ChatState) -> dict[str, Any]:
@@ -521,21 +453,21 @@ def build_chat_graph(provider: str, model_name: str) -> Any:
         history = state.get("history", [])
 
         if not context:
-            answer_text = "I could not find matching information in the indexed documents."
+            answer_text = "I could not find matching information in the PDFs."
         elif llm is None:
-            answer_text = "Retrieval-only mode found these sections:\n\n" + context
+            answer_text = "Matching PDF sections:\n\n" + context
         else:
             prompt = ChatPromptTemplate.from_messages(
                 [
                     (
                         "system",
-                        "Answer only from the supplied document context. "
-                        "If the answer is missing, say so. Cite sources as [1], [2], etc.",
+                        "Answer only from the PDF context. If the answer is absent, "
+                        "say so. Cite sources using [1], [2], and so on.",
                     ),
                     (
                         "human",
-                        "Recent conversation:\n{history}\n\n"
-                        "Question:\n{question}\n\nDocument context:\n{context}",
+                        "Recent conversation:\n{history}\n\nQuestion:\n{question}"
+                        "\n\nPDF context:\n{context}",
                     ),
                 ]
             )
@@ -548,17 +480,14 @@ def build_chat_graph(provider: str, model_name: str) -> Any:
                 }
             )
 
-        new_history = history + [f"User: {question}", f"Assistant: {answer_text}"]
-        return {"answer": answer_text, "history": new_history[-12:]}
+        history = history + [f"User: {question}", f"Assistant: {answer_text}"]
+        return {"answer": answer_text, "history": history[-12:]}
 
     def agent_step(state: ChatState) -> dict[str, Any]:
         answer_text = run_agent(state["question"], llm)
         history = state.get("history", [])
-        new_history = history + [
-            f"User: {state['question']}",
-            f"Assistant: {answer_text}",
-        ]
-        return {"answer": answer_text, "history": new_history[-12:], "sources": []}
+        history = history + [f"User: {state['question']}", f"Assistant: {answer_text}"]
+        return {"answer": answer_text, "history": history[-12:], "sources": []}
 
     graph = StateGraph(ChatState)
     graph.add_node("retrieve", retrieve)
@@ -572,7 +501,6 @@ def build_chat_graph(provider: str, model_name: str) -> Any:
     graph.add_edge("retrieve", "answer")
     graph.add_edge("answer", END)
     graph.add_edge("agent", END)
-
     return graph.compile(checkpointer=InMemorySaver())
 
 
@@ -586,21 +514,14 @@ def ask_chatbot(
     thread_id: str = "default",
     use_agent: bool = False,
 ) -> dict[str, Any]:
-    """Ask one question using the saved ChromaDB knowledge base."""
     graph_key = (provider, model_name)
     if graph_key not in GRAPHS:
-        GRAPHS[graph_key] = build_chat_graph(provider, model_name)
+        GRAPHS[graph_key] = build_graph(provider, model_name)
 
     result = GRAPHS[graph_key].invoke(
-        {
-            "question": question,
-            "provider": provider,
-            "model_name": model_name,
-            "use_agent": use_agent,
-        },
+        {"question": question, "use_agent": use_agent},
         config={"configurable": {"thread_id": thread_id}},
     )
-
     return {
         "answer": result.get("answer", ""),
         "sources": result.get("sources", []),
@@ -612,19 +533,15 @@ def ask_chatbot(
 
 
 # =============================================================================
-# 9. FASTAPI REST/JSON BACKEND
+# 8. FASTAPI REST API
 # =============================================================================
 
 def create_app() -> Any:
-    """Create the local REST API used later by a web interface."""
     try:
         from fastapi import FastAPI, HTTPException
         from pydantic import BaseModel, Field
     except ImportError as exc:
         raise RuntimeError("Install FastAPI, Pydantic, and Uvicorn") from exc
-
-    class IndexRequest(BaseModel):
-        folder: str = str(DOCUMENTS_FOLDER)
 
     class SearchRequest(BaseModel):
         question: str = Field(min_length=1)
@@ -637,33 +554,27 @@ def create_app() -> Any:
         thread_id: str = "default"
         use_agent: bool = False
 
-    app = FastAPI(
-        title="Simple Document RAG Chatbot",
-        version="1.0.0",
-        description="One-file LangChain + LangGraph + ChromaDB chatbot backend",
-    )
+    app = FastAPI(title="PDF RAG Chatbot", version="1.0.0")
 
     @app.get("/health")
     def health() -> dict[str, Any]:
-        database = get_database()
         return {
             "status": "ok",
-            "document_folder": str(DOCUMENTS_FOLDER),
-            "stored_chunks": len(database.get().get("ids", [])),
-            "D_drive_blocked": True,
+            "pdf_folder": str(PDF_FOLDER),
+            "pdf_count": len(find_pdfs()),
+            "stored_chunks": len(get_database().get().get("ids", [])),
         }
 
     @app.post("/index")
-    def api_index(request: IndexRequest) -> dict[str, int]:
+    def api_index() -> dict[str, int]:
         try:
-            return index_documents(Path(request.folder))
+            return index_pdfs()
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/search")
     def api_search(request: SearchRequest) -> list[dict[str, Any]]:
-        results = search_documents(request.question, request.limit)
-        return [result.__dict__ for result in results]
+        return [result.__dict__ for result in search_pdfs(request.question, request.limit)]
 
     @app.post("/chat")
     def api_chat(request: ChatRequest) -> dict[str, Any]:
@@ -682,36 +593,28 @@ def create_app() -> Any:
 
 
 # =============================================================================
-# 10. SIMPLE TERMINAL COMMANDS
+# 9. TERMINAL COMMANDS
 # =============================================================================
 
 def build_commands() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        description="Simple one-file PDF RAG chatbot",
-        epilog=(
-            "Start with: python chatbot.py index\n"
-            "Then ask:  python chatbot.py ask \"What do the PDFs say?\""
-        ),
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-    )
+    parser = argparse.ArgumentParser(description="One-file PDF RAG chatbot")
     commands = parser.add_subparsers(dest="command", required=True)
 
-    index = commands.add_parser("index", help="Index the configured Desktop folder")
-    index.add_argument("--folder", type=Path, default=DOCUMENTS_FOLDER)
+    commands.add_parser("index", help="Index the 22 PDFs")
 
-    search = commands.add_parser("search", help="Search ChromaDB without an LLM")
+    search = commands.add_parser("search", help="Search the PDFs without an LLM")
     search.add_argument("question")
     search.add_argument("--limit", type=int, default=5)
 
-    ask = commands.add_parser("ask", help="Ask the LangGraph RAG chatbot")
+    ask = commands.add_parser("ask", help="Ask the LangGraph chatbot")
     ask.add_argument("question")
     ask.add_argument("--provider", default=DEFAULT_LLM_PROVIDER)
     ask.add_argument("--model", default=DEFAULT_LLM_MODEL)
     ask.add_argument("--thread", default="terminal")
     ask.add_argument("--agent", action="store_true")
 
-    commands.add_parser("models", help="Show the supported model providers")
-    commands.add_parser("serve", help="Start the FastAPI server")
+    commands.add_parser("models", help="Show model choices")
+    commands.add_parser("serve", help="Start the REST API")
     return parser
 
 
@@ -720,12 +623,10 @@ def main() -> int:
 
     try:
         if args.command == "index":
-            index_documents(args.folder)
-
+            index_pdfs()
         elif args.command == "search":
-            results = search_documents(args.question, args.limit)
+            results = search_pdfs(args.question, args.limit)
             print(json.dumps([result.__dict__ for result in results], indent=2))
-
         elif args.command == "ask":
             response = ask_chatbot(
                 question=args.question,
@@ -735,19 +636,15 @@ def main() -> int:
                 use_agent=args.agent,
             )
             print(json.dumps(response, indent=2))
-
         elif args.command == "models":
-            print_models()
-
+            show_models()
         elif args.command == "serve":
             try:
                 import uvicorn
             except ImportError as exc:
-                raise RuntimeError("Install the API server with: pip install uvicorn") from exc
+                raise RuntimeError("Install Uvicorn with: pip install uvicorn") from exc
             uvicorn.run(create_app(), host="127.0.0.1", port=8000)
-
         return 0
-
     except Exception as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1

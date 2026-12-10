@@ -26,9 +26,10 @@ The code currently uses the Desktop folder containing the 22 PDFs:
 
     C:\Users\rsodh\OneDrive\Desktop\docs for chatbot
 
-To use another folder, change only `DOCUMENTS_FOLDER` near the top of `chatbot.py`.
+To use another folder, change only `PDF_FOLDER` near the top of `chatbot.py`.
 
-The complete `D:` drive is blocked. The chatbot cannot scan any folder on that drive.
+There is no general computer or drive scanner. The chatbot reads only `*.pdf`
+files from this exact C-drive folder.
 
 ## Install
 
@@ -41,10 +42,6 @@ The complete `D:` drive is blocked. The chatbot cannot scan any folder on that d
     python chatbot.py index
 
 This performs the complete document pipeline and saves the vectors in ChromaDB.
-
-To temporarily use a different folder without editing the code:
-
-    python chatbot.py index --folder "C:\path\to\documents"
 
 ## 2. Search without an LLM
 
@@ -97,6 +94,6 @@ The settings at the beginning of `chatbot.py` control:
 - Vector size
 - Chunk size and overlap
 - Default LLM provider and model
-- Blocked drives
+- Fixed PDF input folder
 
 The implementation remains in one Python file so each stage can be read from top to bottom.
