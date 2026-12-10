@@ -8,7 +8,7 @@ The learning flow is:
         ↓
     read PDF text with PyMuPDF
         ↓
-    split text into chunks
+    split text into chunks with the BGE-large tokenizer
         ↓
     create 1,024-number BGE-large embeddings
         ↓
@@ -22,14 +22,9 @@ The learning flow is:
 
 ## Current document folder
 
-The code currently uses the Desktop folder containing the 22 PDFs:
-
-    C:\Users\rsodh\OneDrive\Desktop\docs for chatbot
-
-To use another folder, change only `PDF_FOLDER` near the top of `chatbot.py`.
-
-There is no general computer or drive scanner. The chatbot reads only `*.pdf`
-files from this exact C-drive folder.
+The default PDF folder is `OneDrive/Desktop/docs for chatbot` inside your home
+directory. Set the `CHATBOT_PDF_FOLDER` environment variable to use a different
+folder. The chatbot searches that folder and its subfolders for PDFs.
 
 ## Install
 
@@ -51,8 +46,13 @@ The configured retrieval method is hybrid:
                       ↓
     Reciprocal Rank Fusion
 
-`BAAI/bge-large-en-v1.5` is a large local CPU model. Its first indexing run can
-take a long time on this laptop; later searches reuse the saved Chroma vectors.
+`BAAI/bge-large-en-v1.5` uses CUDA when available and falls back to CPU. Its
+tokenizer creates chunks of up to 300 content tokens with about 50 tokens of
+overlap. Run the index command again to replace an older word-based index.
+
+Searches reuse the saved Chroma vectors. A running server builds BM25 on its
+first search and reuses it until you reindex through `POST /index`. Each
+standalone CLI invocation starts a new process.
 
 ## 2. Search without an LLM
 
@@ -103,8 +103,7 @@ The settings at the beginning of `chatbot.py` control:
 - ChromaDB folder
 - Embedding model
 - Vector size
-- Chunk size and overlap
+- Token chunk size and overlap
 - Default LLM provider and model
-- Fixed PDF input folder
 
 The implementation remains in one Python file so each stage can be read from top to bottom.
