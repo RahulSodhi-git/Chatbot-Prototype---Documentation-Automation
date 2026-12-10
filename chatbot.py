@@ -19,6 +19,57 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TypedDict
 
+import pymupdf
+import uvicorn
+from fastapi import FastAPI, HTTPException
+from langchain.agents import create_agent
+from langchain_chroma import Chroma
+from langchain_core.documents import Document
+from langchain_core.output_parsers import StrOutputParser
+from langchain_core.prompts import ChatPromptTemplate
+from langchain_core.tools import tool
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.graph import END, START, StateGraph
+from pydantic import BaseModel, Field
+
+# These providers are optional. Keeping their imports here makes the file easy
+# to inspect while allowing retrieval-only mode to work without every package.
+try:
+    from langchain_ollama import ChatOllama
+except ImportError:
+    ChatOllama = None
+
+try:
+    from langchain_openai import ChatOpenAI
+except ImportError:
+    ChatOpenAI = None
+
+try:
+    from langchain_google_genai import ChatGoogleGenerativeAI
+except ImportError:
+    ChatGoogleGenerativeAI = None
+
+try:
+    from langchain_community.chat_models import ChatLlamaCpp
+except ImportError:
+    ChatLlamaCpp = None
+
+try:
+    from langchain_huggingface import (
+        ChatHuggingFace,
+        HuggingFaceEmbeddings,
+        HuggingFacePipeline,
+    )
+except ImportError:
+    ChatHuggingFace = None
+    HuggingFaceEmbeddings = None
+    HuggingFacePipeline = None
+
+# Some academic PDFs contain recoverable font or color-profile problems.
+# PyMuPDF still extracts them; these two lines only hide noisy diagnostics.
+pymupdf.TOOLS.mupdf_display_errors(False)
+pymupdf.TOOLS.mupdf_display_warnings(False)
+
 
 # =============================================================================
 # 1. SIMPLE SETTINGS
@@ -77,18 +128,12 @@ def clean_text(text: str) -> str:
 
 def read_pdf(path: Path) -> list[tuple[int, str]]:
     """Extract text from each readable page of one PDF."""
-    try:
-        from pypdf import PdfReader
-    except ImportError as exc:
-        raise RuntimeError("Install PDF support with: pip install pypdf") from exc
-
     pages = []
-    reader = PdfReader(str(path))
-
-    for page_number, page in enumerate(reader.pages, start=1):
-        text = clean_text(page.extract_text() or "")
-        if text:
-            pages.append((page_number, text))
+    with pymupdf.open(path) as document:
+        for page_number, page in enumerate(document, start=1):
+            text = clean_text(page.get_text("text", sort=True))
+            if text:
+                pages.append((page_number, text))
 
     return pages
 
@@ -145,12 +190,10 @@ def get_embeddings() -> Any:
         return SimpleEmbeddings()
 
     if EMBEDDING_TYPE == "huggingface":
-        try:
-            from langchain_huggingface import HuggingFaceEmbeddings
-        except ImportError as exc:
+        if HuggingFaceEmbeddings is None:
             raise RuntimeError(
                 "Install with: pip install langchain-huggingface sentence-transformers"
-            ) from exc
+            )
 
         return HuggingFaceEmbeddings(
             model_name=EMBEDDING_MODEL,
@@ -166,11 +209,6 @@ def get_embeddings() -> Any:
 
 def get_database() -> Any:
     """Open the ChromaDB collection used by this chatbot."""
-    try:
-        from langchain_chroma import Chroma
-    except ImportError as exc:
-        raise RuntimeError("Install with: pip install langchain-chroma chromadb") from exc
-
     CHROMA_FOLDER.mkdir(parents=True, exist_ok=True)
     return Chroma(
         collection_name=CHROMA_COLLECTION,
@@ -186,11 +224,6 @@ def make_chunk_id(path: Path, page: int, chunk_number: int, text: str) -> str:
 
 def index_pdfs() -> dict[str, int]:
     """Replace the current collection with fresh vectors from the PDF folder."""
-    try:
-        from langchain_core.documents import Document
-    except ImportError as exc:
-        raise RuntimeError("Install LangChain with: pip install langchain") from exc
-
     pdfs = find_pdfs()
     documents = []
     document_ids = []
@@ -294,17 +327,13 @@ def get_llm(provider: str, model_name: str) -> Any:
         return None
 
     if provider == "ollama":
-        try:
-            from langchain_ollama import ChatOllama
-        except ImportError as exc:
-            raise RuntimeError("Install with: pip install langchain-ollama") from exc
+        if ChatOllama is None:
+            raise RuntimeError("Install with: pip install langchain-ollama")
         return ChatOllama(model=model_name, temperature=0.1)
 
     if provider == "openrouter":
-        try:
-            from langchain_openai import ChatOpenAI
-        except ImportError as exc:
-            raise RuntimeError("Install with: pip install langchain-openai") from exc
+        if ChatOpenAI is None:
+            raise RuntimeError("Install with: pip install langchain-openai")
         api_key = os.getenv("OPENROUTER_API_KEY")
         if not api_key:
             raise RuntimeError("Set OPENROUTER_API_KEY first")
@@ -316,21 +345,17 @@ def get_llm(provider: str, model_name: str) -> Any:
         )
 
     if provider == "gemini":
-        try:
-            from langchain_google_genai import ChatGoogleGenerativeAI
-        except ImportError as exc:
-            raise RuntimeError("Install with: pip install langchain-google-genai") from exc
+        if ChatGoogleGenerativeAI is None:
+            raise RuntimeError("Install with: pip install langchain-google-genai")
         if not os.getenv("GOOGLE_API_KEY"):
             raise RuntimeError("Set GOOGLE_API_KEY first")
         return ChatGoogleGenerativeAI(model=model_name, temperature=0.1)
 
     if provider == "llama_cpp":
-        try:
-            from langchain_community.chat_models import ChatLlamaCpp
-        except ImportError as exc:
+        if ChatLlamaCpp is None:
             raise RuntimeError(
                 "Install with: pip install langchain-community llama-cpp-python"
-            ) from exc
+            )
         model_path = Path(model_name).resolve()
         if not model_path.is_file():
             raise FileNotFoundError(f"GGUF model not found: {model_path}")
@@ -343,12 +368,10 @@ def get_llm(provider: str, model_name: str) -> Any:
         )
 
     if provider == "huggingface":
-        try:
-            from langchain_huggingface import ChatHuggingFace, HuggingFacePipeline
-        except ImportError as exc:
+        if ChatHuggingFace is None or HuggingFacePipeline is None:
             raise RuntimeError(
                 "Install with: pip install langchain-huggingface transformers torch"
-            ) from exc
+            )
         model_path = Path(model_name).resolve()
         if not model_path.exists():
             raise FileNotFoundError(f"Local model not found: {model_path}")
@@ -381,11 +404,6 @@ def show_models() -> None:
 # =============================================================================
 
 def make_agent_tools() -> list[Any]:
-    try:
-        from langchain_core.tools import tool
-    except ImportError as exc:
-        raise RuntimeError("Install LangChain with: pip install langchain") from exc
-
     @tool
     def search_pdf_knowledge(question: str) -> str:
         """Search the indexed PDF collection for information about a question."""
@@ -398,11 +416,6 @@ def make_agent_tools() -> list[Any]:
 def run_agent(question: str, llm: Any) -> str:
     if llm is None:
         raise RuntimeError("Agent mode needs an LLM")
-
-    try:
-        from langchain.agents import create_agent
-    except ImportError as exc:
-        raise RuntimeError("Install LangChain with: pip install langchain") from exc
 
     agent = create_agent(
         model=llm,
@@ -430,14 +443,6 @@ class ChatState(TypedDict, total=False):
 
 
 def build_graph(provider: str, model_name: str) -> Any:
-    try:
-        from langchain_core.output_parsers import StrOutputParser
-        from langchain_core.prompts import ChatPromptTemplate
-        from langgraph.checkpoint.memory import InMemorySaver
-        from langgraph.graph import END, START, StateGraph
-    except ImportError as exc:
-        raise RuntimeError("Install LangChain and LangGraph") from exc
-
     llm = get_llm(provider, model_name)
 
     def choose_path(state: ChatState) -> str:
@@ -537,12 +542,6 @@ def ask_chatbot(
 # =============================================================================
 
 def create_app() -> Any:
-    try:
-        from fastapi import FastAPI, HTTPException
-        from pydantic import BaseModel, Field
-    except ImportError as exc:
-        raise RuntimeError("Install FastAPI, Pydantic, and Uvicorn") from exc
-
     class SearchRequest(BaseModel):
         question: str = Field(min_length=1)
         limit: int = Field(default=5, ge=1, le=20)
@@ -639,10 +638,6 @@ def main() -> int:
         elif args.command == "models":
             show_models()
         elif args.command == "serve":
-            try:
-                import uvicorn
-            except ImportError as exc:
-                raise RuntimeError("Install Uvicorn with: pip install uvicorn") from exc
             uvicorn.run(create_app(), host="127.0.0.1", port=8000)
         return 0
     except Exception as exc:

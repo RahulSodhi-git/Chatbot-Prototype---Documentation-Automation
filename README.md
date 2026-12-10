@@ -6,7 +6,7 @@ The learning flow is:
 
     PDF folder
         ↓
-    read PDF text
+    read PDF text with PyMuPDF
         ↓
     split text into chunks
         ↓
