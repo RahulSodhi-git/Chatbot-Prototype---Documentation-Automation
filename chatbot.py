@@ -19,6 +19,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TypedDict
 
+# Windows can cache Hugging Face models without symlinks. Hide that one-time warning.
+os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
+
 import pymupdf
 import uvicorn
 from fastapi import FastAPI, HTTPException
@@ -31,6 +34,7 @@ from langchain_core.tools import tool
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, Field
+from rank_bm25 import BM25Okapi
 
 # These providers are optional. Keeping their imports here makes the file easy
 # to inspect while allowing retrieval-only mode to work without every package.
@@ -82,11 +86,15 @@ PROJECT_FOLDER = Path(__file__).parent
 CHROMA_FOLDER = PROJECT_FOLDER / "data" / "chroma"
 CHROMA_COLLECTION = "chatbot_documents"
 
-# "simple" works immediately and downloads nothing.
-# Change to "huggingface" later for stronger semantic search.
-EMBEDDING_TYPE = "simple"
-EMBEDDING_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
-VECTOR_SIZE = 384
+# Hybrid search combines semantic vectors with exact keyword matching.
+EMBEDDING_TYPE = "hybrid"
+EMBEDDING_MODEL = "BAAI/bge-large-en-v1.5"
+VECTOR_SIZE = 1024
+
+# Dense search understands meaning. BM25 keyword search finds exact terms.
+DENSE_SEARCH_WEIGHT = 0.7
+KEYWORD_SEARCH_WEIGHT = 0.3
+RRF_CONSTANT = 60
 
 CHUNK_SIZE_WORDS = 300
 CHUNK_OVERLAP_WORDS = 50
@@ -94,6 +102,10 @@ CHUNK_OVERLAP_WORDS = 50
 # The default mode searches the PDFs without requiring an LLM.
 DEFAULT_LLM_PROVIDER = "retrieval"
 DEFAULT_LLM_MODEL = "no-llm"
+
+# These keep the large embedding model and database loaded between questions.
+EMBEDDINGS: Any = None
+DATABASE: Any = None
 
 
 # =============================================================================
@@ -186,21 +198,37 @@ class SimpleEmbeddings:
 
 def get_embeddings() -> Any:
     """Create the selected embedding model."""
-    if EMBEDDING_TYPE == "simple":
-        return SimpleEmbeddings()
+    global EMBEDDINGS
 
-    if EMBEDDING_TYPE == "huggingface":
+    if EMBEDDINGS is not None:
+        return EMBEDDINGS
+
+    if EMBEDDING_TYPE == "simple":
+        EMBEDDINGS = SimpleEmbeddings()
+        return EMBEDDINGS
+
+    if EMBEDDING_TYPE in {"huggingface", "hybrid"}:
         if HuggingFaceEmbeddings is None:
             raise RuntimeError(
                 "Install with: pip install langchain-huggingface sentence-transformers"
             )
 
-        return HuggingFaceEmbeddings(
+        EMBEDDINGS = HuggingFaceEmbeddings(
             model_name=EMBEDDING_MODEL,
-            encode_kwargs={"normalize_embeddings": True},
+            model_kwargs={"device": "cpu"},
+            encode_kwargs={
+                "normalize_embeddings": True,
+                "batch_size": 8,
+            },
+            query_encode_kwargs={
+                "prompt": "Represent this sentence for searching relevant passages: ",
+                "normalize_embeddings": True,
+            },
+            show_progress=True,
         )
+        return EMBEDDINGS
 
-    raise ValueError("EMBEDDING_TYPE must be 'simple' or 'huggingface'")
+    raise ValueError("EMBEDDING_TYPE must be 'simple', 'huggingface', or 'hybrid'")
 
 
 # =============================================================================
@@ -209,12 +237,18 @@ def get_embeddings() -> Any:
 
 def get_database() -> Any:
     """Open the ChromaDB collection used by this chatbot."""
+    global DATABASE
+
+    if DATABASE is not None:
+        return DATABASE
+
     CHROMA_FOLDER.mkdir(parents=True, exist_ok=True)
-    return Chroma(
+    DATABASE = Chroma(
         collection_name=CHROMA_COLLECTION,
         persist_directory=str(CHROMA_FOLDER),
         embedding_function=get_embeddings(),
     )
+    return DATABASE
 
 
 def make_chunk_id(path: Path, page: int, chunk_number: int, text: str) -> str:
@@ -224,6 +258,8 @@ def make_chunk_id(path: Path, page: int, chunk_number: int, text: str) -> str:
 
 def index_pdfs() -> dict[str, int]:
     """Replace the current collection with fresh vectors from the PDF folder."""
+    global DATABASE
+
     pdfs = find_pdfs()
     documents = []
     document_ids = []
@@ -265,6 +301,7 @@ def index_pdfs() -> dict[str, int]:
 
     database = get_database()
     database.delete_collection()
+    DATABASE = None
     database = get_database()
     database.add_documents(documents, ids=document_ids)
 
@@ -277,19 +314,77 @@ def index_pdfs() -> dict[str, int]:
     return report
 
 
-def search_pdfs(question: str, limit: int = 5) -> list[SearchResult]:
-    """Return the PDF chunks most closely related to a question."""
-    matches = get_database().similarity_search_with_score(question, k=limit)
-    results = []
+def keyword_tokens(text: str) -> list[str]:
+    """Create lowercase words for BM25 keyword search."""
+    return re.findall(r"[a-z0-9]+", text.lower())
 
-    for document, distance in matches:
-        score = 1.0 / (1.0 + max(float(distance), 0.0))
+
+def result_key(text: str, metadata: dict[str, Any]) -> str:
+    """Identify the same chunk when dense and keyword search both find it."""
+    return (
+        f"{metadata.get('file')}|{metadata.get('page')}|"
+        f"{metadata.get('chunk')}|{hashlib.sha1(text.encode()).hexdigest()}"
+    )
+
+
+def search_pdfs(question: str, limit: int = 5) -> list[SearchResult]:
+    """Combine BGE semantic search and BM25 keyword search."""
+    database = get_database()
+    candidate_limit = max(limit * 4, 20)
+
+    stored = database.get(include=["documents", "metadatas"])
+    texts = stored.get("documents") or []
+    metadatas = stored.get("metadatas") or []
+    if not texts:
+        return []
+
+    # 1. Dense search: BGE-large understands semantic meaning.
+    dense_matches = database.similarity_search_with_score(
+        question,
+        k=candidate_limit,
+    )
+
+    # 2. Sparse search: BM25 rewards exact words and technical terms.
+    bm25 = BM25Okapi([keyword_tokens(text) for text in texts])
+    keyword_scores = bm25.get_scores(keyword_tokens(question))
+    keyword_order = sorted(
+        (index for index, score in enumerate(keyword_scores) if score > 0),
+        key=lambda index: keyword_scores[index],
+        reverse=True,
+    )[:candidate_limit]
+
+    # 3. Fusion: combine both rankings. A result found by both rises higher.
+    fused_scores: dict[str, float] = {}
+    chunk_data: dict[str, tuple[str, dict[str, Any]]] = {}
+
+    for rank, (document, _distance) in enumerate(dense_matches, start=1):
+        key = result_key(document.page_content, document.metadata)
+        fused_scores[key] = fused_scores.get(key, 0.0) + (
+            DENSE_SEARCH_WEIGHT / (RRF_CONSTANT + rank)
+        )
+        chunk_data[key] = (document.page_content, document.metadata)
+
+    for rank, index in enumerate(keyword_order, start=1):
+        text = texts[index]
+        metadata = metadatas[index]
+        key = result_key(text, metadata)
+        fused_scores[key] = fused_scores.get(key, 0.0) + (
+            KEYWORD_SEARCH_WEIGHT / (RRF_CONSTANT + rank)
+        )
+        chunk_data[key] = (text, metadata)
+
+    ranked_keys = sorted(fused_scores, key=fused_scores.get, reverse=True)[:limit]
+    best_score = fused_scores[ranked_keys[0]] if ranked_keys else 1.0
+
+    results = []
+    for key in ranked_keys:
+        text, metadata = chunk_data[key]
         results.append(
             SearchResult(
-                text=document.page_content,
-                file=document.metadata.get("file", "Unknown PDF"),
-                page=int(document.metadata.get("page", 0)),
-                score=score,
+                text=text,
+                file=metadata.get("file", "Unknown PDF"),
+                page=int(metadata.get("page", 0)),
+                score=fused_scores[key] / best_score,
             )
         )
 
