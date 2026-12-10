@@ -10,11 +10,11 @@ The learning flow is:
         ↓
     split text into chunks
         ↓
-    create 384-number embeddings
+    create 1,024-number BGE-large embeddings
         ↓
     save vectors in ChromaDB
         ↓
-    retrieve matching chunks with LangChain
+    combine BGE semantic search with BM25 keyword search
         ↓
     control the steps with LangGraph
         ↓
@@ -42,6 +42,17 @@ files from this exact C-drive folder.
     python chatbot.py index
 
 This performs the complete document pipeline and saves the vectors in ChromaDB.
+
+The configured retrieval method is hybrid:
+
+    BGE-large semantic search (1,024 dimensions, 70%)
+                      +
+    BM25 exact-keyword search (30%)
+                      ↓
+    Reciprocal Rank Fusion
+
+`BAAI/bge-large-en-v1.5` is a large local CPU model. Its first indexing run can
+take a long time on this laptop; later searches reuse the saved Chroma vectors.
 
 ## 2. Search without an LLM
 
