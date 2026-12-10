@@ -1,81 +1,105 @@
-# Intelligent Document Knowledge System
+# Offline Document Knowledge System — Part 1
 
-Part 1 of the chatbot project: turn documents into searchable knowledge.
+The complete Part 1 learning code is intentionally contained in one file:
 
-## What this part does
+**offline_knowledge_base.py**
 
-1. Scans approved folders without modifying source files.
-2. Extracts text from common document formats.
-3. Splits extracted text into overlapping chunks.
-4. Converts each chunk into an embedding vector.
-5. Stores vectors and source metadata in ChromaDB.
-6. Converts a question with the same embedding model and returns the nearest chunks.
+It performs the full flow:
 
-The embedding model does not store documents. It only creates vectors. ChromaDB stores the
-vectors, chunk text, and source metadata.
+    documents
+        ↓
+    extract text
+        ↓
+    split into chunks
+        ↓
+    convert chunks into vectors
+        ↓
+    store vectors and source information in SQLite
+        ↓
+    convert a question into a vector
+        ↓
+    return the closest document chunks
 
-## Supported sources
+LangChain, LangGraph, an LLM, an API server, and an interface are intentionally not used yet.
 
-- Text, Markdown, code, CSV, JSON, YAML, XML, HTML, and Jupyter notebooks
-- PDF through pypdf
-- Word through python-docx
-- Excel through openpyxl
-- PowerPoint through python-pptx
-- Images through the optional OCR dependencies and a local Tesseract installation
+## Run immediately—no installation required
 
-## Setup
+The default learning mode uses only Python and works without internet:
 
-Use Python 3.12. The computer currently has Python 3.14, which is intentionally excluded because
-some AI packages may not support it yet.
+    python offline_knowledge_base.py self-test
 
-    py -3.12 -m venv .venv
-    .venv\Scripts\activate
-    python -m pip install --upgrade pip
-    pip install -e ".[dev]"
+Index a folder:
 
-## Index documents
+    python offline_knowledge_base.py index "D:\Documents"
 
-    knowledge index "D:\Documents" --db data/chroma
+Search it:
 
-The default embedding model is `BAAI/bge-small-en-v1.5`. The first run downloads it.
+    python offline_knowledge_base.py search "What is the annual leave policy?"
 
-For a fast demonstration that downloads no AI model, use the deterministic test embedder:
+Check the local database:
 
-    knowledge index "D:\Documents" --embedder hashing --db data/chroma-demo
+    python offline_knowledge_base.py status
 
-## Search
+Read a file without indexing it:
 
-    knowledge search "What is the annual leave policy?" --db data/chroma
+    python offline_knowledge_base.py inspect "D:\Documents\policy.txt"
 
-Search must use the same embedding model and vector collection used during indexing.
+The local vector bank is saved at **data/offline_knowledge.sqlite3**.
 
-## Explain a file
+## What offline embedding means here
 
-    knowledge inspect "D:\Documents\policy.pdf"
+The default hashing embedder creates a 384-number vector using local word features. It is
+dependency-free and makes the complete process easy to study. It is not as intelligent as a
+trained semantic embedding model.
 
-## Run tests
+After the basic flow is clear, download an embedding model once and keep it in a laptop folder.
+Then run it without internet:
 
-    pytest
+    pip install sentence-transformers
+    python offline_knowledge_base.py index "D:\Documents" ^
+      --embedder sentence-transformers ^
+      --model "C:\models\bge-small-en-v1.5" ^
+      --database data\bge_knowledge.sqlite3
+
+The program uses local-files-only mode, so it will not silently download a model.
+
+Good local embedding models to compare later:
+
+- BAAI BGE Small English
+- Multilingual E5 Small
+- Nomic Embed Text
+- all-MiniLM-L6-v2
+
+Each embedding model should use a separate database file.
+
+## Optional document packages
+
+Plain text, Markdown, code, CSV, JSON, HTML, and notebooks work with the Python standard
+library. Other formats require local parser packages:
+
+    pip install -r requirements-optional.txt
+
+Image OCR additionally requires Tesseract installed on Windows.
 
 ## Safety
 
-- Scanning is read-only.
-- System, cache, environment, secret, and executable files are excluded by default.
+- Source documents are read-only.
 - Symlinks are not followed.
-- File count and individual file size have configurable limits.
-- Original files remain in their current locations.
+- Windows system, cache, environment, executable, and common secret files are excluded.
+- Original documents remain in their current locations.
+- Only extracted chunks, vectors, file paths, and metadata are stored locally.
 
-## Project structure
+## Learning order inside the file
 
-    src/knowledge_base/
-      scanner.py       safe file discovery
-      parsers.py       file-to-text extraction
-      chunker.py       overlapping text chunks
-      embeddings.py    embedding-provider interface
-      vectorstores.py  vector-store interface
-      pipeline.py      indexing and retrieval orchestration
-      cli.py           terminal commands
+1. Configuration and data objects
+2. Safe file scanning
+3. Document parsing
+4. Chunking
+5. Embedding models
+6. SQLite vector bank
+7. Indexing and retrieval
+8. Command-line program
 
-LangChain, LangGraph, the LLM answer generator, and the web interface belong to later project
-parts. This package deliberately keeps Part 1 understandable and independently testable.
+This is the offline foundation. LangChain and LangGraph will be added only after this flow works
+with real laptop documents.
 
