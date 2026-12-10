@@ -1,0 +1,9 @@
+Employee Handbook - Sample Knowledge Base
+
+Annual leave: Full-time employees receive 24 paid vacation days per calendar year.
+Leave requests should be submitted to the employee's manager at least 10 working days in advance.
+
+Remote work: Employees may work remotely up to three days per week after manager approval.
+Company confidential information must only be accessed on an approved device through the company VPN.
+
+Technical support: For account access problems, employees should contact the internal IT service desk.
