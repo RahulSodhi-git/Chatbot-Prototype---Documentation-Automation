@@ -16,7 +16,9 @@ import os
 import re
 import sys
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
+from threading import Lock
 from typing import Any, TypedDict
 
 # Windows can cache Hugging Face models without symlinks. Hide that one-time warning.
@@ -100,8 +102,8 @@ DENSE_SEARCH_WEIGHT = 0.7
 KEYWORD_SEARCH_WEIGHT = 0.3
 RRF_CONSTANT = 60
 
-CHUNK_SIZE_WORDS = 300
-CHUNK_OVERLAP_WORDS = 50
+CHUNK_SIZE_TOKENS = 300
+CHUNK_OVERLAP_TOKENS = 50
 
 # The default mode searches the PDFs without requiring an LLM.
 DEFAULT_LLM_PROVIDER = "retrieval"
@@ -110,6 +112,7 @@ DEFAULT_LLM_MODEL = "no-llm"
 # These keep the large embedding model and database loaded between questions.
 EMBEDDINGS: Any = None
 DATABASE: Any = None
+INDEX_LOCK = Lock()
 
 
 # =============================================================================
@@ -154,21 +157,40 @@ def read_pdf(path: Path) -> list[tuple[int, str]]:
     return pages
 
 
+@lru_cache(maxsize=1)
+def get_chunk_tokenizer() -> Any:
+    from transformers import AutoTokenizer
+
+    return AutoTokenizer.from_pretrained(EMBEDDING_MODEL, use_fast=True)
+
+
 def split_text(text: str) -> list[str]:
-    """Split long page text into overlapping groups of words."""
-    words = text.split()
-    step = CHUNK_SIZE_WORDS - CHUNK_OVERLAP_WORDS
+    """Split original page text into overlapping embedding-token windows."""
+    tokenizer = get_chunk_tokenizer()
+    max_tokens = tokenizer.model_max_length - tokenizer.num_special_tokens_to_add()
+    chunk_size = min(CHUNK_SIZE_TOKENS, max_tokens)
+    if not 0 <= CHUNK_OVERLAP_TOKENS < chunk_size:
+        raise ValueError("Token overlap must be nonnegative and smaller than chunk size")
 
-    if step <= 0:
-        raise ValueError("Chunk overlap must be smaller than chunk size")
-
+    encoded = tokenizer(
+        text, add_special_tokens=False, return_offsets_mapping=True, verbose=False
+    )
+    offsets = encoded.offset_mapping
+    word_ids = encoded.word_ids()
     chunks = []
-    for start in range(0, len(words), step):
-        chunk_words = words[start : start + CHUNK_SIZE_WORDS]
-        if chunk_words:
-            chunks.append(" ".join(chunk_words))
-        if start + CHUNK_SIZE_WORDS >= len(words):
+    start = 0
+    while start < len(offsets):
+        end = min(start + chunk_size, len(offsets))
+        # Keep whole words where possible while measuring length in model tokens.
+        while start + 1 < end < len(offsets) and word_ids[end - 1] == word_ids[end]:
+            end -= 1
+        chunks.append(text[offsets[start][0] : offsets[end - 1][1]])
+        if end == len(offsets):
             break
+        next_start = max(start + 1, end - CHUNK_OVERLAP_TOKENS)
+        while next_start > start + 1 and word_ids[next_start - 1] == word_ids[next_start]:
+            next_start -= 1
+        start = next_start
 
     return chunks
 
@@ -268,6 +290,7 @@ def index_pdfs() -> dict[str, int]:
     global DATABASE
 
     pdfs = find_pdfs()
+    get_chunk_tokenizer()
     documents = []
     document_ids = []
     failed = 0
@@ -306,11 +329,13 @@ def index_pdfs() -> dict[str, int]:
     if not documents:
         raise RuntimeError("No readable PDF text was found")
 
-    database = get_database()
-    database.delete_collection()
-    DATABASE = None
-    database = get_database()
-    database.add_documents(documents, ids=document_ids)
+    with INDEX_LOCK:
+        get_keyword_index.cache_clear()
+        database = get_database()
+        database.delete_collection()
+        DATABASE = None
+        database = get_database()
+        database.add_documents(documents, ids=document_ids)
 
     report = {
         "pdfs_found": len(pdfs),
@@ -326,6 +351,18 @@ def keyword_tokens(text: str) -> list[str]:
     return re.findall(r"[a-z0-9]+", text.lower())
 
 
+@lru_cache(maxsize=1)
+def get_keyword_index(
+    database: Any,
+) -> tuple[list[str], list[dict[str, Any]], BM25Okapi | None]:
+    """Build the keyword index once for the current collection in this process."""
+    stored = database.get(include=["documents", "metadatas"])
+    texts = stored.get("documents") or []
+    metadatas = stored.get("metadatas") or []
+    corpus = [keyword_tokens(text) for text in texts]
+    return texts, metadatas, BM25Okapi(corpus) if any(corpus) else None
+
+
 def result_key(text: str, metadata: dict[str, Any]) -> str:
     """Identify the same chunk when dense and keyword search both find it."""
     return (
@@ -336,24 +373,21 @@ def result_key(text: str, metadata: dict[str, Any]) -> str:
 
 def search_pdfs(question: str, limit: int = 5) -> list[SearchResult]:
     """Combine BGE semantic search and BM25 keyword search."""
-    database = get_database()
     candidate_limit = max(limit * 4, 20)
+    with INDEX_LOCK:
+        database = get_database()
+        texts, metadatas, bm25 = get_keyword_index(database)
+        if not texts:
+            return []
 
-    stored = database.get(include=["documents", "metadatas"])
-    texts = stored.get("documents") or []
-    metadatas = stored.get("metadatas") or []
-    if not texts:
-        return []
-
-    # 1. Dense search: BGE-large understands semantic meaning.
-    dense_matches = database.similarity_search_with_score(
-        question,
-        k=candidate_limit,
-    )
+        # Use the same collection snapshot for dense results and the BM25 corpus.
+        dense_matches = database.similarity_search_with_score(
+            question,
+            k=candidate_limit,
+        )
 
     # 2. Sparse search: BM25 rewards exact words and technical terms.
-    bm25 = BM25Okapi([keyword_tokens(text) for text in texts])
-    keyword_scores = bm25.get_scores(keyword_tokens(question))
+    keyword_scores = bm25.get_scores(keyword_tokens(question)) if bm25 is not None else []
     keyword_order = sorted(
         (index for index, score in enumerate(keyword_scores) if score > 0),
         key=lambda index: keyword_scores[index],
@@ -659,11 +693,14 @@ def create_app() -> Any:
 
     @app.get("/health")
     def health() -> dict[str, Any]:
+        pdf_count = len(find_pdfs())
+        with INDEX_LOCK:
+            stored_chunks = len(get_database().get(include=[]).get("ids", []))
         return {
             "status": "ok",
             "pdf_folder": str(PDF_FOLDER),
-            "pdf_count": len(find_pdfs()),
-            "stored_chunks": len(get_database().get().get("ids", [])),
+            "pdf_count": pdf_count,
+            "stored_chunks": stored_chunks,
         }
 
     @app.post("/index")
