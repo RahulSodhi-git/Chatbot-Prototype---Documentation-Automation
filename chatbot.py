@@ -80,7 +80,11 @@ pymupdf.TOOLS.mupdf_display_warnings(False)
 # =============================================================================
 
 # This is the only input location. The program reads PDFs only from this folder.
-PDF_FOLDER = Path(r"C:\Users\rsodh\OneDrive\Desktop\docs for chatbot")
+PDF_FOLDER = Path(
+    os.environ.get(
+        "CHATBOT_PDF_FOLDER", Path.home() / "OneDrive" / "Desktop" / "docs for chatbot"
+    )
+).expanduser()
 
 PROJECT_FOLDER = Path(__file__).parent
 CHROMA_FOLDER = PROJECT_FOLDER / "data" / "chroma"
@@ -213,9 +217,12 @@ def get_embeddings() -> Any:
                 "Install with: pip install langchain-huggingface sentence-transformers"
             )
 
+        import torch
+
+        device = "cuda" if torch.cuda.is_available() else "cpu"
         EMBEDDINGS = HuggingFaceEmbeddings(
             model_name=EMBEDDING_MODEL,
-            model_kwargs={"device": "cpu"},
+            model_kwargs={"device": device},
             encode_kwargs={
                 "normalize_embeddings": True,
                 "batch_size": 8,
