@@ -11,4 +11,7 @@ htmlcov/
 data/
 models/
 *.log
+*.sqlite3
+.env.*
+!.env.example
 

@@ -1,105 +1,154 @@
-# Offline Document Knowledge System — Part 1
+# Local-First Multi-Model Agentic RAG Chatbot
 
-The complete Part 1 learning code is intentionally contained in one file:
+The complete learning backend is in one file: **chatbot.py**.
 
-**offline_knowledge_base.py**
+It contains two levels:
 
-It performs the full flow:
+1. A dependency-free offline document/vector demonstration using SQLite.
+2. The complete AI-engineering backend using LangChain, LangGraph, ChromaDB, embeddings,
+   multiple LLM providers, agent tools, memory, citations, FastAPI, REST, and JSON.
 
-    documents
-        ↓
-    extract text
-        ↓
-    split into chunks
-        ↓
-    convert chunks into vectors
-        ↓
-    store vectors and source information in SQLite
-        ↓
-    convert a question into a vector
-        ↓
-    return the closest document chunks
+## Safety decision
 
-LangChain, LangGraph, an LLM, an API server, and an interface are intentionally not used yet.
+The complete `D:` drive is excluded. The code refuses every path on `D:` and also refuses any
+entire drive root. Only specifically selected folders on allowed drives can be indexed.
 
-## Run immediately—no installation required
+## Architecture
 
-The default learning mode uses only Python and works without internet:
+    selected documents
+          ↓
+    parsing and cleaning
+          ↓
+    overlapping chunks
+          ↓
+    embedding model
+          ↓
+    ChromaDB vector database
+          ↓
+    LangChain retriever and RAG prompt
+          ↓
+    LangGraph routing and memory
+          ↓
+    AI agent and tools
+          ↓
+    selected local or hosted LLM
+          ↓
+    answer with file citations
 
-    python offline_knowledge_base.py self-test
+## Included technology
 
-Index a folder:
+- Document loaders for text, code, CSV, JSON, HTML, notebooks, PDF, Word, Excel, PowerPoint,
+  and optional image OCR
+- Transparent word chunking with overlap
+- Fully offline hashing embeddings for learning
+- Local Hugging Face/Sentence Transformers embeddings for real semantic retrieval
+- ChromaDB persistent vector database
+- LangChain Documents, embeddings, vector store, retriever, prompt, chain, tools, and agents
+- LangGraph StateGraph, conditional routing, state, checkpoint memory, and graph visualization
+- RAG retrieval, MMR retriever support, source scores, and deterministic citations
+- Multi-LLM gateway: retrieval-only, Ollama, llama.cpp, local Hugging Face, Gemini, OpenRouter
+- Agent tools: document search, safe calculator, knowledge-base status, and local time
+- FastAPI endpoints with JSON request and response models
 
-    python offline_knowledge_base.py index "D:\Documents"
+## Step 1: run the dependency-free offline test
 
-Search it:
+    python chatbot.py self-test
 
-    python offline_knowledge_base.py search "What is the annual leave policy?"
+This proves scanning, chunking, 384-number vectors, SQLite storage, retrieval, unchanged-file
+detection, and D-drive blocking without installing packages.
 
-Check the local database:
+## Step 2: create the AI environment
 
-    python offline_knowledge_base.py status
+Use Python 3.10 or newer. This project was tested locally with Python 3.10:
 
-Read a file without indexing it:
+    py -3.10 -m venv .venv
+    .venv\Scripts\activate
+    python -m pip install --upgrade pip
+    pip install -r requirements.txt
 
-    python offline_knowledge_base.py inspect "D:\Documents\policy.txt"
+Copy `.env.example` to `.env` only when provider keys are needed. Never commit `.env`.
 
-The local vector bank is saved at **data/offline_knowledge.sqlite3**.
+## Step 3: index an explicitly selected folder in ChromaDB
 
-## What offline embedding means here
+    python chatbot.py chroma-index "C:\Users\rsodh\Documents\ChatbotKnowledge"
 
-The default hashing embedder creates a 384-number vector using local word features. It is
-dependency-free and makes the complete process easy to study. It is not as intelligent as a
-trained semantic embedding model.
+The initial hashing embedding works locally. After downloading BGE Small to a local folder, use:
 
-After the basic flow is clear, download an embedding model once and keep it in a laptop folder.
-Then run it without internet:
+    python chatbot.py chroma-index "C:\Users\rsodh\Documents\ChatbotKnowledge" ^
+      --embedding-provider huggingface ^
+      --embedding-model "C:\models\bge-small-en-v1.5" ^
+      --collection bge_documents
 
-    pip install sentence-transformers
-    python offline_knowledge_base.py index "D:\Documents" ^
-      --embedder sentence-transformers ^
-      --model "C:\models\bge-small-en-v1.5" ^
-      --database data\bge_knowledge.sqlite3
+Use a different Chroma collection whenever the embedding model changes.
 
-The program uses local-files-only mode, so it will not silently download a model.
+## Step 4: search without an LLM
 
-Good local embedding models to compare later:
+    python chatbot.py chroma-search "What is the annual leave policy?"
 
-- BAAI BGE Small English
-- Multilingual E5 Small
-- Nomic Embed Text
-- all-MiniLM-L6-v2
+## Step 5: run LangGraph in retrieval-only mode
 
-Each embedding model should use a separate database file.
+    python chatbot.py chat "Summarize the leave policy"
 
-## Optional document packages
+This executes the graph and RAG path without needing an LLM.
 
-Plain text, Markdown, code, CSV, JSON, HTML, and notebooks work with the Python standard
-library. Other formats require local parser packages:
+## Step 6: choose an LLM
 
-    pip install -r requirements-optional.txt
+List configured choices:
 
-Image OCR additionally requires Tesseract installed on Windows.
+    python chatbot.py models
 
-## Safety
+Local Ollama example:
 
-- Source documents are read-only.
-- Symlinks are not followed.
-- Windows system, cache, environment, executable, and common secret files are excluded.
-- Original documents remain in their current locations.
-- Only extracted chunks, vectors, file paths, and metadata are stored locally.
+    python chatbot.py chat "Explain the policy" ^
+      --provider ollama --llm-model qwen3.5:2b
 
-## Learning order inside the file
+Local llama.cpp example:
 
-1. Configuration and data objects
-2. Safe file scanning
-3. Document parsing
-4. Chunking
-5. Embedding models
-6. SQLite vector bank
-7. Indexing and retrieval
-8. Command-line program
+    python chatbot.py chat "Explain the policy" ^
+      --provider llama_cpp --llm-model "C:\models\model.gguf"
 
-This is the offline foundation. LangChain and LangGraph will be added only after this flow works
-with real laptop documents.
+OpenRouter free-router example after configuring `OPENROUTER_API_KEY`:
+
+    python chatbot.py chat "Explain the policy" ^
+      --provider openrouter --llm-model openrouter/free --agent
+
+The model provider can change without changing document ingestion, embeddings, ChromaDB, or RAG.
+
+## Step 7: start the REST/JSON API
+
+    python chatbot.py serve
+
+Open the interactive API documentation at:
+
+    http://127.0.0.1:8000/docs
+
+Endpoints:
+
+- `GET /health`
+- `GET /models`
+- `POST /documents/index`
+- `POST /search`
+- `POST /chat`
+- `GET /graph`
+
+Example chat JSON:
+
+    {
+      "message": "What does the policy say?",
+      "provider": "retrieval",
+      "model": "no-llm",
+      "thread_id": "learning-chat",
+      "use_rag": true,
+      "use_agent": false
+    }
+
+## What is deliberately not included yet
+
+- A browser interface
+- ngrok/public access
+- Cloud deployment
+- Automatic scanning of a full laptop or drive
+- File modification or deletion tools
+
+Those belong to later project stages. This stage remains local and read-only.
 
