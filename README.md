@@ -1,154 +1,102 @@
-# Local-First Multi-Model Agentic RAG Chatbot
+# Simple One-File Document Chatbot
 
-The complete learning backend is in one file: **chatbot.py**.
+All chatbot code is in **`chatbot.py`**.
 
-It contains two levels:
+The learning flow is:
 
-1. A dependency-free offline document/vector demonstration using SQLite.
-2. The complete AI-engineering backend using LangChain, LangGraph, ChromaDB, embeddings,
-   multiple LLM providers, agent tools, memory, citations, FastAPI, REST, and JSON.
+    PDF folder
+        ↓
+    read PDF text
+        ↓
+    split text into chunks
+        ↓
+    create 384-number embeddings
+        ↓
+    save vectors in ChromaDB
+        ↓
+    retrieve matching chunks with LangChain
+        ↓
+    control the steps with LangGraph
+        ↓
+    answer with the selected LLM
 
-## Safety decision
+## Current document folder
 
-The complete `D:` drive is excluded. The code refuses every path on `D:` and also refuses any
-entire drive root. Only specifically selected folders on allowed drives can be indexed.
+The code currently uses the Desktop folder containing the 22 PDFs:
 
-## Architecture
+    C:\Users\rsodh\OneDrive\Desktop\docs for chatbot
 
-    selected documents
-          ↓
-    parsing and cleaning
-          ↓
-    overlapping chunks
-          ↓
-    embedding model
-          ↓
-    ChromaDB vector database
-          ↓
-    LangChain retriever and RAG prompt
-          ↓
-    LangGraph routing and memory
-          ↓
-    AI agent and tools
-          ↓
-    selected local or hosted LLM
-          ↓
-    answer with file citations
+To use another folder, change only `DOCUMENTS_FOLDER` near the top of `chatbot.py`.
 
-## Included technology
+The complete `D:` drive is blocked. The chatbot cannot scan any folder on that drive.
 
-- Document loaders for text, code, CSV, JSON, HTML, notebooks, PDF, Word, Excel, PowerPoint,
-  and optional image OCR
-- Transparent word chunking with overlap
-- Fully offline hashing embeddings for learning
-- Local Hugging Face/Sentence Transformers embeddings for real semantic retrieval
-- ChromaDB persistent vector database
-- LangChain Documents, embeddings, vector store, retriever, prompt, chain, tools, and agents
-- LangGraph StateGraph, conditional routing, state, checkpoint memory, and graph visualization
-- RAG retrieval, MMR retriever support, source scores, and deterministic citations
-- Multi-LLM gateway: retrieval-only, Ollama, llama.cpp, local Hugging Face, Gemini, OpenRouter
-- Agent tools: document search, safe calculator, knowledge-base status, and local time
-- FastAPI endpoints with JSON request and response models
-
-## Step 1: run the dependency-free offline test
-
-    python chatbot.py self-test
-
-This proves scanning, chunking, 384-number vectors, SQLite storage, retrieval, unchanged-file
-detection, and D-drive blocking without installing packages.
-
-## Step 2: create the AI environment
-
-Use Python 3.10 or newer. This project was tested locally with Python 3.10:
+## Install
 
     py -3.10 -m venv .venv
     .venv\Scripts\activate
-    python -m pip install --upgrade pip
-    pip install -r requirements.txt
+    python -m pip install -r requirements.txt
 
-Copy `.env.example` to `.env` only when provider keys are needed. Never commit `.env`.
+## 1. Index the documents
 
-## Step 3: index an explicitly selected folder in ChromaDB
+    python chatbot.py index
 
-    python chatbot.py chroma-index "C:\Users\rsodh\Documents\ChatbotKnowledge"
+This performs the complete document pipeline and saves the vectors in ChromaDB.
 
-The initial hashing embedding works locally. After downloading BGE Small to a local folder, use:
+To temporarily use a different folder without editing the code:
 
-    python chatbot.py chroma-index "C:\Users\rsodh\Documents\ChatbotKnowledge" ^
-      --embedding-provider huggingface ^
-      --embedding-model "C:\models\bge-small-en-v1.5" ^
-      --collection bge_documents
+    python chatbot.py index --folder "C:\path\to\documents"
 
-Use a different Chroma collection whenever the embedding model changes.
+## 2. Search without an LLM
 
-## Step 4: search without an LLM
+    python chatbot.py search "What do the documents say about safety?"
 
-    python chatbot.py chroma-search "What is the annual leave policy?"
+## 3. Ask the LangGraph chatbot
 
-## Step 5: run LangGraph in retrieval-only mode
+    python chatbot.py ask "Summarize the main subject of the documents"
 
-    python chatbot.py chat "Summarize the leave policy"
+The default `retrieval` mode is completely local and does not need an LLM.
 
-This executes the graph and RAG path without needing an LLM.
+Ollama example:
 
-## Step 6: choose an LLM
+    python chatbot.py ask "Explain the documents simply" --provider ollama --model qwen3.5:2b
 
-List configured choices:
+OpenRouter example:
+
+    python chatbot.py ask "Explain the documents simply" --provider openrouter --model openrouter/free
+
+Agent example:
+
+    python chatbot.py ask "Find the important rules" --provider ollama --model qwen3.5:2b --agent
+
+Show all model choices:
 
     python chatbot.py models
 
-Local Ollama example:
-
-    python chatbot.py chat "Explain the policy" ^
-      --provider ollama --llm-model qwen3.5:2b
-
-Local llama.cpp example:
-
-    python chatbot.py chat "Explain the policy" ^
-      --provider llama_cpp --llm-model "C:\models\model.gguf"
-
-OpenRouter free-router example after configuring `OPENROUTER_API_KEY`:
-
-    python chatbot.py chat "Explain the policy" ^
-      --provider openrouter --llm-model openrouter/free --agent
-
-The model provider can change without changing document ingestion, embeddings, ChromaDB, or RAG.
-
-## Step 7: start the REST/JSON API
+## 4. Start the REST API
 
     python chatbot.py serve
 
-Open the interactive API documentation at:
+Open the API page:
 
     http://127.0.0.1:8000/docs
 
-Endpoints:
+API endpoints:
 
 - `GET /health`
-- `GET /models`
-- `POST /documents/index`
+- `POST /index`
 - `POST /search`
 - `POST /chat`
-- `GET /graph`
 
-Example chat JSON:
+## Main settings
 
-    {
-      "message": "What does the policy say?",
-      "provider": "retrieval",
-      "model": "no-llm",
-      "thread_id": "learning-chat",
-      "use_rag": true,
-      "use_agent": false
-    }
+The settings at the beginning of `chatbot.py` control:
 
-## What is deliberately not included yet
+- Document folder
+- ChromaDB folder
+- Embedding model
+- Vector size
+- Chunk size and overlap
+- Default LLM provider and model
+- Blocked drives
 
-- A browser interface
-- ngrok/public access
-- Cloud deployment
-- Automatic scanning of a full laptop or drive
-- File modification or deletion tools
-
-Those belong to later project stages. This stage remains local and read-only.
-
+The implementation remains in one Python file so each stage can be read from top to bottom.

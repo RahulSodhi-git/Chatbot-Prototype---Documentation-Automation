@@ -1,30 +1,18 @@
-# Core orchestration and RAG
+# Required for the PDF -> ChromaDB -> LangGraph -> API pipeline
 langchain>=1.2,<2
 langgraph>=1.1,<2
 langgraph-checkpoint>=4,<5
 langchain-chroma>=1.1,<2
 chromadb>=1.5,<2
-
-# Local embeddings
-langchain-huggingface>=1.2,<2
-sentence-transformers>=5.2,<6
-
-# LLM provider adapters
-langchain-ollama>=1.1,<2
-langchain-openai>=1.1,<2
-langchain-google-genai>=4.2,<5
-langchain-community>=0.4,<1
-
-# REST/JSON backend
 fastapi>=0.124,<1
 uvicorn[standard]>=0.38,<1
 pydantic>=2.12,<3
-
-# Document parsers
 pypdf>=6.4,<7
-python-docx>=1.2,<2
-openpyxl>=3.1,<4
-python-pptx>=1.0,<2
-pillow>=12,<13
-pytesseract>=0.3.13,<1
+fonttools>=4.60,<5
 
+# Optional: install only the model provider you choose.
+# pip install langchain-ollama
+# pip install langchain-openai
+# pip install langchain-google-genai
+# pip install langchain-community llama-cpp-python
+# pip install langchain-huggingface sentence-transformers
