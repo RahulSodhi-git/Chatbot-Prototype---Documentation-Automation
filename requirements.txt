@@ -7,8 +7,7 @@ chromadb>=1.5,<2
 fastapi>=0.124,<1
 uvicorn[standard]>=0.38,<1
 pydantic>=2.12,<3
-pypdf>=6.4,<7
-fonttools>=4.60,<5
+pymupdf>=1.28,<2
 
 # Optional: install only the model provider you choose.
 # pip install langchain-ollama
