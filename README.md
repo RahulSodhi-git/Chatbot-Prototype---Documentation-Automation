@@ -64,6 +64,24 @@ fallback with `CHATBOT_FALLBACK_PROVIDER` and `CHATBOT_FALLBACK_MODEL`. A local
 request can use a hosted fallback only if `CHATBOT_ALLOW_HOSTED_FALLBACK=1`.
 Hosted generation sends the retrieved text to the selected provider.
 
+### Local Nemotron
+
+Run a loopback llama.cpp server with the quantized NVIDIA Nemotron 3.5 Bolt
+E4B GGUF. Set its alias to `nemotron-3.5-bolt-e4b`. Use a smaller context and
+partial GPU offload if the model and the embedding models share a low-VRAM GPU.
+
+```powershell
+llama-server -m path/to/Nemotron-3.5-Bolt-E4B-Q4_K_M.gguf --alias nemotron-3.5-bolt-e4b --host 127.0.0.1 --port 8080 -c 4096
+python chatbot.py ask "How does robust auto-tuning work?" --provider llama_server --model nemotron-3.5-bolt-e4b --agent
+```
+
+By default the selected model handles all language-model stages. To choose a
+different model for planning, retrieval retries, or retrieval evaluation, use
+the corresponding `CHATBOT_PLANNER_*`, `CHATBOT_RETRIEVAL_AGENT_*`, or
+`CHATBOT_RETRIEVAL_EVALUATOR_*` environment settings. For a second local
+llama.cpp server, set `CHATBOT_LLAMA_EVALUATOR_URL` to its loopback origin.
+The response includes whether the planner, retrieval retry, and evaluation stages ran.
+
 ## Local API
 
 Set `CHATBOT_API_KEYS` to a JSON object mapping account names to distinct random
