@@ -2,6 +2,7 @@
 langchain>=1.2,<2
 langgraph>=1.1,<2
 langgraph-checkpoint>=4,<5
+langgraph-checkpoint-sqlite>=3.0.1,<5
 langchain-chroma>=1.1,<2
 langchain-huggingface>=1.2,<2
 chromadb>=1.5,<2
@@ -11,6 +12,7 @@ fastapi>=0.124,<1
 uvicorn[standard]>=0.38,<1
 pydantic>=2.12,<3
 pymupdf>=1.28,<2
+filelock>=3.16,<5
 
 # Optional: install only the model provider you choose.
 # pip install langchain-ollama
