@@ -81,6 +81,8 @@ the corresponding `CHATBOT_PLANNER_*`, `CHATBOT_RETRIEVAL_AGENT_*`, or
 `CHATBOT_RETRIEVAL_EVALUATOR_*` environment settings. For a second local
 llama.cpp server, set `CHATBOT_LLAMA_EVALUATOR_URL` to its loopback origin.
 The response includes whether the planner, retrieval retry, and evaluation stages ran.
+Agent rewrites add search candidates alongside the original question. Rewrites
+can improve coverage when their evidence is relevant to the original intent.
 
 ## Local API
 
