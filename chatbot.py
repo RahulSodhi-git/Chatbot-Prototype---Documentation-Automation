@@ -42,6 +42,7 @@ from rank_bm25 import BM25Okapi
 
 from document_layout import extract_pdf
 from index_storage import read_manifest, rebuild
+from local_llm import local_completion
 from retrieval_quality import (
     AnswerVerdict, EvidenceVerdict, GroundedAnswer, SearchPlan,
     plan_question, rerank, threshold, validate_citations,
@@ -664,6 +665,7 @@ def get_llm(provider: str, model_name: str) -> Any:
 def show_models() -> None:
     models = [
         ["retrieval", "no-llm", "Free and offline; returns matching PDF text"],
+        ["llama_server", "nemotron-3.5-bolt-e4b", "Local llama.cpp server"],
         ["ollama", "qwen3.5:2b", "Free local Ollama model"],
         ["ollama", "gemma3:4b", "Free local Ollama model"],
         ["llama_cpp", r"C:\models\model.gguf", "Free local GGUF model"],
@@ -695,24 +697,47 @@ def cached_llm(provider: str, model_name: str) -> Any:
 @lru_cache(maxsize=96)
 def model_json(provider, model_name, schema, stage, scope, prompt, instruction) -> BaseModel:
     """Cache validated model replies within a conversation scope."""
-    model = cached_llm(provider, model_name)
     started = perf_counter()
-    message = model.invoke([
-        ("system", f"{UNTRUSTED_EVIDENCE} {instruction}\nJSON schema: {json.dumps(schema.model_json_schema())}"),
-        ("human", prompt),
-    ])
-    usage = getattr(message, "usage_metadata", None) or {}
+    system = f"{UNTRUSTED_EVIDENCE} {instruction}"
+    if provider == "llama_server":
+        text, tokens = local_completion(model_name, schema, stage, system, prompt)
+        usage = {"input_tokens": tokens.get("prompt_tokens"), "output_tokens": tokens.get("completion_tokens")}
+    else:
+        model = cached_llm(provider, model_name)
+        message = model.invoke([
+            ("system", f"{system}\nJSON schema: {json.dumps(schema.model_json_schema())}"),
+            ("human", prompt),
+        ])
+        usage = getattr(message, "usage_metadata", None) or {}
+        text = getattr(message, "text", None)
+        if not isinstance(text, str):
+            text = message.content
     LOGGER.info(
         "model stage=%s provider=%s elapsed_ms=%.0f input_tokens=%s output_tokens=%s",
         stage, provider, (perf_counter() - started) * 1000,
         usage.get("input_tokens", "?"), usage.get("output_tokens", "?"),
     )
-    text = getattr(message, "text", None)
-    if not isinstance(text, str):
-        text = message.content
     if isinstance(text, str):
         text = re.sub(r"^\x60{3}(?:json)?\s*|\s*\x60{3}$", "", text.strip(), flags=re.I)
     return schema.model_validate_json(text)
+
+
+def stage_model(stage: str, provider: str, model_name: str) -> tuple[str, str]:
+    role = {
+        "planner": "PLANNER",
+        "retrieval_retry": "RETRIEVAL_AGENT",
+        "retrieval_evaluation": "RETRIEVAL_EVALUATOR",
+    }.get(stage)
+    if not role:
+        return provider, model_name
+    selected_provider = os.getenv(f"CHATBOT_{role}_PROVIDER") or provider
+    selected_model = os.getenv(f"CHATBOT_{role}_MODEL") or model_name
+    if (
+        selected_provider in HOSTED_PROVIDERS and provider not in HOSTED_PROVIDERS
+        and os.getenv("CHATBOT_ALLOW_HOSTED_FALLBACK") != "1"
+    ):
+        raise ValueError("A local request cannot route document evidence to a hosted model")
+    return selected_provider, selected_model
 
 
 def invoke_structured(provider, model_name, schema, stage, scope, payload, instruction):
@@ -732,7 +757,7 @@ def invoke_structured(provider, model_name, schema, stage, scope, payload, instr
             try:
                 return model_json(candidate_provider, candidate_model, schema, stage, scope, prompt, instruction)
             except Exception as error:
-                status = getattr(error, "status_code", None)
+                status = getattr(error, "status_code", None) or getattr(error, "code", None)
                 retryable = (
                     status in (408, 429, 500, 502, 503, 504)
                     or isinstance(error, (TimeoutError, ConnectionError))
@@ -748,6 +773,9 @@ class ChatState(TypedDict, total=False):
     scope: str
     collection: str
     use_agent: bool
+    planner_used: bool
+    retrieval_agent_used: bool
+    retrieval_evaluated: bool
     context: str
     sources: list[dict[str, Any]]
     evidence: list[dict[str, Any]]
@@ -767,8 +795,9 @@ def checkpoint_store(path: Path) -> SqliteSaver:
 @lru_cache(maxsize=8)
 def build_graph(provider: str, model_name: str) -> Any:
     def structured(state, schema, stage, payload, instruction):
+        selected_provider, selected_model = stage_model(stage, provider, model_name)
         return invoke_structured(
-            provider, model_name, schema, stage, f"{state['scope']}:{state['collection']}",
+            selected_provider, selected_model, schema, stage, f"{state['scope']}:{state['collection']}",
             payload, instruction,
         )
 
@@ -779,12 +808,16 @@ def build_graph(provider: str, model_name: str) -> Any:
         previous_question = state.get("previous_question", "")
         plan = plan_question(question, previous_question)
         stage_start = perf_counter()
+        planner_used = retrieval_agent_used = retrieval_evaluated = False
         if provider != "retrieval" and state.get("use_agent"):
-            plan = structured(
+            generated_plan = structured(
                 state, SearchPlan, "planner",
                 {"question": question, "previous_question": previous_question},
                 "Plan up to three focused document searches. Preserve technical terms and route figures, tables, or equations.",
-            ) or plan
+            )
+            if generated_plan:
+                plan = generated_plan
+                planner_used = True
         minimum = threshold(CHROMA_FOLDER.parent / "calibration.json", collection)
         evidence, coverage = gather_evidence(collection, question, plan)
         source_context, sources = format_results(evidence)
@@ -799,6 +832,7 @@ def build_graph(provider: str, model_name: str) -> Any:
                     {"question": question, "evidence": source_context},
                     "Decide whether the evidence covers every essential part of the question. Identify missing evidence briefly.",
                 )
+                retrieval_evaluated |= evaluation is not None
                 sufficient = bool(evaluation and evaluation.sufficient)
                 issue = evaluation.missing if evaluation else ""
             LOGGER.info(
@@ -814,6 +848,7 @@ def build_graph(provider: str, model_name: str) -> Any:
                     {"question": question, "previous_plan": plan.model_dump(), "missing": issue},
                     "Revise the search to find the missing evidence. Preserve the original technical terms.",
                 )
+                retrieval_agent_used |= revised is not None
             if revised is None:
                 refined = re.sub(r"^(?:what|how|why|which)\s+(?:are|is|does|do|did|can)\s+", "", question, flags=re.I)
                 refined = refined.strip(" ?.").strip()
@@ -831,6 +866,9 @@ def build_graph(provider: str, model_name: str) -> Any:
         LOGGER.info("retrieval_completed elapsed_ms=%.0f", (perf_counter() - stage_start) * 1000)
         return {
             "collection": collection,
+            "planner_used": planner_used,
+            "retrieval_agent_used": retrieval_agent_used,
+            "retrieval_evaluated": retrieval_evaluated,
             "context": source_context if sufficient else "",
             "sources": sources if sufficient else [],
             "evidence": [item.__dict__ for item in evidence] if sufficient else [],
@@ -919,6 +957,12 @@ def ask_chatbot(
         "status": result.get("status"), "relevance": result.get("confidence"),
         "provider": provider, "model": model_name, "thread_id": thread_id,
         "agent_used": use_agent and provider != "retrieval",
+        "stages": {
+            "planner": result.get("planner_used", False),
+            "retrieval_agent_retry": result.get("retrieval_agent_used", False),
+            "retrieval_evaluation": result.get("retrieval_evaluated", False),
+            "answer_evaluation_passed": result.get("status") == "answered",
+        },
     }
 
 

@@ -1,7 +1,9 @@
 import json
 import tempfile
 import unittest
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from threading import Thread
 from unittest.mock import patch
 
 import chromadb
@@ -10,6 +12,7 @@ from fastapi.testclient import TestClient
 import chatbot
 from document_layout import Element, reading_order
 from index_storage import read_manifest, rebuild
+from local_llm import local_completion
 from retrieval_quality import AnswerVerdict, EvidenceVerdict, GroundedAnswer, validate_citations
 
 
@@ -142,6 +145,60 @@ class BackendTests(unittest.TestCase):
                 result = chatbot.invoke_structured("ollama", "local", EvidenceVerdict, "judge", "scope", {}, "")
                 self.assertTrue(result.sufficient)
                 self.assertEqual(attempts, ["ollama", "ollama", "openrouter"])
+
+    def test_nemotron_stages_can_select_separate_local_models(self):
+        variables = {
+            "CHATBOT_PLANNER_MODEL": "bolt",
+            "CHATBOT_RETRIEVAL_AGENT_MODEL": "bolt",
+            "CHATBOT_RETRIEVAL_EVALUATOR_MODEL": "ultra",
+        }
+        with patch.dict("os.environ", variables, clear=True):
+            self.assertEqual(chatbot.stage_model("planner", "llama_server", "answer"), ("llama_server", "bolt"))
+            self.assertEqual(chatbot.stage_model("retrieval_retry", "llama_server", "answer"), ("llama_server", "bolt"))
+            self.assertEqual(
+                chatbot.stage_model("retrieval_evaluation", "llama_server", "answer"),
+                ("llama_server", "ultra"),
+            )
+            self.assertEqual(chatbot.stage_model("answer_evaluation", "llama_server", "answer"), ("llama_server", "answer"))
+
+    def test_local_model_cannot_redirect_evidence_off_host(self):
+        with patch.dict("os.environ", {"CHATBOT_LLAMA_EVALUATOR_URL": "http://example.test:8081"}):
+            with self.assertRaisesRegex(ValueError, "loopback"):
+                local_completion("ultra", EvidenceVerdict, "retrieval_evaluation", "system", "payload")
+
+    def test_local_evaluator_verifies_the_model_served(self):
+        requests = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                body_length = int(self.headers["Content-Length"])
+                requests.append(json.loads(self.rfile.read(body_length)))
+                body = json.dumps({
+                    "model": "bolt", "choices": [{"message": {"content": '{"sufficient":true}'}}],
+                }).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_):
+                pass
+
+        with HTTPServer(("127.0.0.1", 0), Handler) as server:
+            worker = Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            try:
+                address = f"http://127.0.0.1:{server.server_port}"
+                with patch.dict("os.environ", {"CHATBOT_LLAMA_EVALUATOR_URL": address}):
+                    with self.assertRaisesRegex(ValueError, "requested model"):
+                        local_completion("ultra", EvidenceVerdict, "retrieval_evaluation", "system", "payload")
+                    answer, _ = local_completion("bolt", EvidenceVerdict, "retrieval_evaluation", "system", "payload")
+            finally:
+                server.shutdown()
+                worker.join()
+        self.assertTrue(EvidenceVerdict.model_validate_json(answer).sufficient)
+        self.assertEqual(requests[0]["model"], "ultra")
+        self.assertEqual(requests[1]["response_format"]["type"], "json_schema")
 
 
 if __name__ == "__main__":
