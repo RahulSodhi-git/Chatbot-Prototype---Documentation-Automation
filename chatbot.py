@@ -531,21 +531,36 @@ def search_pdfs(question: str, limit: int = 5) -> list[SearchResult]:
     return [replace(item) for item in results]
 
 
-def gather_evidence(collection: str, question: str, plan: SearchPlan, limit: int = 6) -> tuple[list, list]:
+def gather_evidence(
+    collection: str, question: str, plan: SearchPlan, limit: int = 6,
+    *, baseline_plan: SearchPlan | None = None,
+) -> tuple[list, list]:
     evidence = {}
     coverage = []
     required = set()
-    for query in plan.queries:
+    baseline = baseline_plan or plan_question(question)
+    baseline_keys = {(query.text, query.kind) for query in baseline.queries}
+    queries = {(query.text, query.kind): query for query in [*baseline.queries, *plan.queries]}
+    for query_key, query in queries.items():
         hits = ranked_search(collection, query.text, query.kind, min(limit, 5))
-        coverage.append(hits[0].relevance if hits else 0.0)
+        if query_key in baseline_keys:
+            coverage.append(hits[0].relevance if hits else 0.0)
         for item in hits:
             key = item.chunk_id or (item.file, item.page, item.text)
             evidence[key] = replace(item)
-            if item is hits[0]:
+            if item is hits[0] and query_key in baseline_keys:
                 required.add(key)
-    if len(plan.queries) == 1:
+    if len(queries) == 1:
         return list(evidence.values())[:limit], coverage
     ranked = rerank(question, list(evidence.values()), len(evidence))
+    if len(queries) > len(baseline_keys) and len(coverage) == 1:
+        # A rewrite can improve coverage only if its evidence scores against the original intent.
+        original = baseline.queries[0]
+        compatible = [item for item in ranked if original.kind == "any" or item.kind == original.kind]
+        if compatible and original.text != question:
+            compatible = rerank(original.text, [replace(item) for item in compatible], 1)
+        if compatible:
+            coverage[0] = max(coverage[0], compatible[0].relevance)
     selected = ranked[:limit]
     key_for = lambda item: item.chunk_id or (item.file, item.page, item.text)
     if limit >= len(required):
@@ -806,7 +821,8 @@ def build_graph(provider: str, model_name: str) -> Any:
         collection = active_collection()
         state = {**state, "collection": collection}
         previous_question = state.get("previous_question", "")
-        plan = plan_question(question, previous_question)
+        baseline_plan = plan_question(question, previous_question)
+        plan = baseline_plan
         stage_start = perf_counter()
         planner_used = retrieval_agent_used = retrieval_evaluated = False
         if provider != "retrieval" and state.get("use_agent"):
@@ -819,7 +835,7 @@ def build_graph(provider: str, model_name: str) -> Any:
                 plan = generated_plan
                 planner_used = True
         minimum = threshold(CHROMA_FOLDER.parent / "calibration.json", collection)
-        evidence, coverage = gather_evidence(collection, question, plan)
+        evidence, coverage = gather_evidence(collection, question, plan, baseline_plan=baseline_plan)
         source_context, sources = format_results(evidence)
         confidence = min(coverage, default=0.0)
         sufficient = False
@@ -857,7 +873,9 @@ def build_graph(provider: str, model_name: str) -> Any:
                 revised = plan_question(refined, previous_question)
             if revised == plan:
                 break
-            next_evidence, next_coverage = gather_evidence(collection, question, revised)
+            next_evidence, next_coverage = gather_evidence(
+                collection, question, revised, baseline_plan=baseline_plan,
+            )
             plan = revised
             evidence, coverage = next_evidence, next_coverage
             confidence = min(coverage, default=0.0)

@@ -13,7 +13,7 @@ import chatbot
 from document_layout import Element, reading_order
 from index_storage import read_manifest, rebuild
 from local_llm import local_completion
-from retrieval_quality import AnswerVerdict, EvidenceVerdict, GroundedAnswer, validate_citations
+from retrieval_quality import AnswerVerdict, EvidenceVerdict, GroundedAnswer, SearchPlan, SearchQuery, validate_citations
 
 
 class BackendTests(unittest.TestCase):
@@ -87,7 +87,7 @@ class BackendTests(unittest.TestCase):
         requests = []
         plans = []
 
-        def gather(collection, question, plan):
+        def gather(collection, question, plan, *, baseline_plan=None):
             plans.append(plan)
             return [source], [0.9]
 
@@ -160,6 +160,20 @@ class BackendTests(unittest.TestCase):
                 ("llama_server", "ultra"),
             )
             self.assertEqual(chatbot.stage_model("answer_evaluation", "llama_server", "answer"), ("llama_server", "answer"))
+
+    def test_agent_rewrite_keeps_original_evidence_and_confidence(self):
+        baseline = chatbot.SearchResult("Original evidence", "source.pdf", 1, 1, chunk_id="gold", relevance=0.9)
+        extra = chatbot.SearchResult("Rewrite result", "other.pdf", 1, 1, chunk_id="other", relevance=0.1)
+        plan = SearchPlan(queries=[SearchQuery(text="Unfocused rewrite")])
+        with (
+            patch.object(chatbot, "ranked_search", side_effect=[[baseline], [extra]]) as search,
+            patch.object(chatbot, "rerank", return_value=[extra, baseline]) as reranker,
+        ):
+            hits, coverage = chatbot.gather_evidence("collection", "Original question?", plan, limit=1)
+        self.assertEqual([call.args[1] for call in search.call_args_list], ["Original question?", "Unfocused rewrite"])
+        self.assertEqual(reranker.call_args.args[0], "Original question?")
+        self.assertEqual([hit.chunk_id for hit in hits], ["gold"])
+        self.assertEqual(coverage, [0.9])
 
     def test_local_model_cannot_redirect_evidence_off_host(self):
         with patch.dict("os.environ", {"CHATBOT_LLAMA_EVALUATOR_URL": "http://example.test:8081"}):
