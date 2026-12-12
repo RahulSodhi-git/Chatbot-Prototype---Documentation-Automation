@@ -1,4 +1,10 @@
-# Technical PDF chatbot
+<p align="center"><img src="assets/animated-rag-pipeline.svg" alt="Animated evidence-grounded PDF chatbot pipeline" width="100%"></p>
+
+# Technical PDF Chatbot
+
+<p align="center"><strong>Hybrid retrieval, evidence validation, and cited answers over technical documents.</strong></p>
+
+<p align="center"><img alt="Python" src="https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white"> <img alt="FastAPI" src="https://img.shields.io/badge/FastAPI-local%20API-009688?logo=fastapi&logoColor=white"> <img alt="RAG" src="https://img.shields.io/badge/RAG-evidence--grounded-8A2BE2"></p>
 
 The chatbot indexes a local PDF folder and answers questions with page-level
 evidence. The default PDF directory is `OneDrive/Desktop/docs for chatbot`
