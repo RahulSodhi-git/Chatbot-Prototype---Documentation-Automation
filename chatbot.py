@@ -102,8 +102,8 @@ CHROMA_COLLECTION = "chatbot_documents"
 
 # Hybrid search combines semantic vectors with exact keyword matching.
 EMBEDDING_TYPE = "hybrid"
-EMBEDDING_MODEL = "BAAI/bge-large-en-v1.5"
-VECTOR_SIZE = 1024
+EMBEDDING_MODEL = "BAAI/bge-small-en-v1.5"
+VECTOR_SIZE = 384
 
 # Dense search understands meaning. BM25 keyword search finds exact terms.
 DENSE_SEARCH_WEIGHT = 0.7
@@ -117,7 +117,7 @@ CHUNK_OVERLAP_TOKENS = 50
 DEFAULT_LLM_PROVIDER = "retrieval"
 DEFAULT_LLM_MODEL = "no-llm"
 
-# These keep the large embedding model and database loaded between questions.
+# These keep the embedding model and database loaded between questions.
 EMBEDDINGS: Any = None
 INDEX_LOCK = RLock()
 LOGGER = logging.getLogger("chatbot")
