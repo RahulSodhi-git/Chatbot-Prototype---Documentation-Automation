@@ -2,6 +2,8 @@
 
 # Technical PDF Chatbot
 
+[![Backend CI and Delivery](https://github.com/RahulSodhi-git/Chatbot-Prototype---Documentation-Automation/actions/workflows/backend-ci-cd.yml/badge.svg)](https://github.com/RahulSodhi-git/Chatbot-Prototype---Documentation-Automation/actions/workflows/backend-ci-cd.yml)
+
 <p align="center"><strong>Hybrid retrieval, evidence validation, and cited answers over technical documents.</strong></p>
 
 <p align="center"><img alt="Python" src="https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white"> <img alt="FastAPI" src="https://img.shields.io/badge/FastAPI-local%20API-009688?logo=fastapi&logoColor=white"> <img alt="RAG" src="https://img.shields.io/badge/RAG-evidence--grounded-8A2BE2"></p>
@@ -19,9 +21,11 @@ python -m pip install -r requirements.txt
 python chatbot.py index
 ```
 
-BGE-large and the MiniLM cross-encoder use CUDA when a compatible PyTorch
-build and GPU are available. They also run on CPU. The model weights are
-downloaded on first use and cached locally.
+BGE-small and the MiniLM cross-encoder use CUDA when a compatible PyTorch
+build and GPU are available. They also run on CPU. BGE-small produces
+384-dimensional vectors and is the practical default for lower-powered
+development computers. The model weights are downloaded on first use and
+cached locally.
 
 For OCR, place Tesseract's `eng.traineddata` in `data/tessdata` or set
 `CHATBOT_TESSDATA` to the directory containing it. OCR covers scanned pages and
@@ -114,3 +118,12 @@ accounts. Set `CHATBOT_LOG_LEVEL` to control stage timings, token counts,
 decisions, and errors in the logs.
 
 Run the backend regression tests with `python -m unittest discover -s tests -v`.
+
+## CI and delivery
+
+GitHub Actions runs the Python 3.12 backend checks and regression tests for
+every pull request to `main` and every push to `main` or a `codex/**` branch.
+After a tested commit reaches `main`, the workflow creates a downloadable
+source package in the workflow run's **Artifacts** section. This is continuous
+delivery of the tested backend source; live deployment will be added after a
+hosting target is selected.
