@@ -122,7 +122,7 @@ Run the backend regression tests with `python -m unittest discover -s tests -v`.
 ## CI and delivery
 
 GitHub Actions runs the Python 3.12 backend checks and regression tests for
-every pull request to `main` and every push to `main` or a `codex/**` branch.
+every pull request to `main` and every push to `main`.
 After a tested commit reaches `main`, the workflow creates a downloadable
 source package in the workflow run's **Artifacts** section. This is continuous
 delivery of the tested backend source; live deployment will be added after a
